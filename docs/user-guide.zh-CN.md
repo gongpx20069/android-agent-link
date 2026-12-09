@@ -386,7 +386,9 @@ Agent 原生保存的会话历史和项目文件保留，可通过
 手机或交互式 Server 输入 `/rename 新名称` 即可重命名当前 Chat，手机命令菜单
 也提供名称编辑框。请先完成正在运行、排队的任务及会话切换。确认后两端和
 AgentLink 的历史会话选择器使用新名称，重连、重启和旧目录响应不会把名称改回去。
-Qwen 复用原生 ACP 重命名接口；其他当前接入的 Provider 使用 Bridge 保存的名称，
+原生 SDK 模式的 Copilot 会更新原始会话名称，并读回确认，已绑定会话遵守原生的 100 字符长度限制；
+需要更新并重启 Server，不能仅更新手机端。Qwen 复用原生 ACP 重命名接口；
+ACP 兼容模式的 Copilot 和其他当前接入的 Provider 使用 Bridge 保存的名称，
 它们独立运行的原生界面不保证同步改名。恢复已命名会话时采用其保存的名称。
 详见 [Provider 说明](../bridge/README.md#session-renaming)。此功能需要同时更新 **App 和 Bridge**。
 

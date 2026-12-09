@@ -144,20 +144,28 @@ class AcpAgentManager:
 
     def rename_session(self, chat_id: str, agent_id: str, workspace_path: str,
                        session_id: str | None, title: str) -> bool:
-        # The other supported baselines have no ACP/SDK naming RPC. Never send
-        # a TUI slash command as a model prompt or modify a provider database.
-        if agent_id != "qwen-code" or not session_id:
+        native_copilot = agent_id == "copilot-cli" and self._copilot_transport == "sdk"
+        # Never send a TUI slash command as a prompt or modify a provider database.
+        if not session_id or (agent_id != "qwen-code" and not native_copilot):
             return False
+        if native_copilot and len(title) > 100:
+            raise AcpAgentError("Copilot session names must contain 1-100 characters.")
         with self._chat_lock(chat_id):
             live = self._get_session(chat_id)
             if live is not None:
                 live.ensure_replaceable()
                 if live.session_id != session_id:
                     raise AcpAgentError("Session changed. Refresh before renaming.")
+                if native_copilot and live._workspace != str(_resolve_workspace(workspace_path)):
+                    raise AcpAgentError("Workspace changed. Refresh before renaming.")
                 return live.rename(title)
             with self._claim_session(chat_id, agent_id, session_id):
-                session = self._session_type(agent_id).start_without_session(agent_id, workspace_path)
+                session_type = self._session_type(agent_id)
+                session = (session_type.load_for_continue(agent_id, workspace_path, session_id, True)
+                           if native_copilot else session_type.start_without_session(agent_id, workspace_path))
                 try:
+                    if native_copilot and session.session_id != session_id:
+                        raise AcpAgentError("Copilot did not restore the requested session for renaming.")
                     session._session_id = session_id
                     return session.rename(title)
                 finally:

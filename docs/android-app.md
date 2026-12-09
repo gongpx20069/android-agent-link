@@ -2,6 +2,27 @@
 
 This document describes the current AgentLink Android client implementation.
 
+## Rotation and Activity lifetime
+
+MainActivity handles orientation and window-size configuration changes in place.
+Compose receives the updated configuration/constraints and relayouts, without
+destroying the UI's connection owner, handing tasks to the background service,
+or reconstructing encrypted stores solely because the phone rotated. Ordinary
+background/foreground ownership rules remain unchanged. Other Activity recreation
+still restores the selected tab/chat, dashboard controls and saveable text drafts.
+Robolectric tests run the real Activity on API 28/35, repeatedly changing portrait/
+landscape configurations and separately recreating it; hardware Keystore and real
+phone transport behavior are not inferred from these tests.
+
+## Copilot session names
+
+The existing Rename command sends the shared rename request; with an updated
+Server using native Copilot SDK transport, it also sets and confirms the original
+Copilot session name. Update/restart the Server as well as the app when deploying
+this fix. Bound native Copilot names are limited to 100 characters; a rejected or
+unconfirmed native rename stays a visible error instead of pretending an alias is
+the native title. Unbound chats and providers without naming RPCs retain Bridge aliases.
+
 ## Immediate Copilot input
 
 The existing Add action sends text to native Copilot during active foreground

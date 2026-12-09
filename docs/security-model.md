@@ -219,7 +219,8 @@ workspace paths and shim contents are never interpolated into a command shell.
 
 Chat renaming is an authenticated, idle-only metadata operation. Titles are
 single-line text bounded to 256 UTF-16 code units, not command-shell arguments or
-model prompts. The Qwen ACP extension is invoked with structured JSON and an
+model prompts. Native Copilot's SDK name set/get RPCs and the Qwen ACP extension
+are invoked with structured parameters and an
 authoritative session/workspace; false confirmations, permission errors and
 transport failures do not silently become Bridge-only success. Fallback names
 stay in Bridge-owned private storage, not vendor session databases. Native

@@ -194,10 +194,15 @@ completed cancellation, and does not clear the remaining queue or mark idle
 before authoritative status/events arrive. Timeout is an unknown outcome, not
 proof the task stopped.
 
-`chat.rename` is an idle-only metadata operation, never a model prompt. Qwen's
-ACP `renameSession` extension is used for bound sessions; only method-not-found
-permits a Bridge-only fallback. Other provider errors fail without publishing a
-new title. Providers without a supported naming API use persistent Bridge aliases
+`chat.rename` is an idle-only metadata operation, never a model prompt. Native
+Copilot uses SDK `session.name.set` and reads back `session.name.get` before
+publishing success; names are limited to 100 characters for bound native Copilot
+sessions. A restored session is resumed with pending work disabled and released
+after naming, without sending a prompt or replaying history. Native naming errors,
+including an older CLI missing the RPC, are explicit failures, not alias-only success.
+Qwen's ACP `renameSession` extension is used for bound sessions; only its
+method-not-found permits a Bridge-only fallback. Other provider errors fail without
+publishing a new title. Providers without a supported naming API use persistent Bridge aliases
 scoped by agent, canonical workspace and session ID (not private provider files).
 An unbound Chat can also be named; its alias is associated on first binding.
 Confirmed changes publish `chat.title` with `chatTitle`, monotonic `titleRevision`

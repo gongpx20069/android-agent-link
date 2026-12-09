@@ -61,6 +61,13 @@ a persistent global error banner; real transport and storage errors remain visib
 
 ### Copilot immediate input
 
+Native Copilot renaming shares the existing serialized chat/session mutation path.
+It uses the SDK's session name set/get RPCs and publishes shared title revisions
+only after native readback matches. Closed bindings are temporarily resumed with
+`continue_pending_work=False`, then closed; no model turn or private-file edit is
+used to rename a session. ACP-only Copilot and providers without a naming API
+retain their Bridge alias behavior.
+
 Native Copilot text supplements use a separate ordered delivery lane belonging
 to the active foreground operation, not a second prompt runner. It calls
 `send(mode="immediate")` without changing the session's output/permission sink.
@@ -83,6 +90,11 @@ and visible metadata without fetching transcripts or registering/resuming chats.
 Fullscreen/keep-awake and sensor/landscape orientation changes are scoped to the
 visible foreground page. The landscape choice and original orientation policy
 are saved across Activity recreation; the prior policy is restored on exit.
+MainActivity handles orientation/window-size changes without recreation, letting
+Compose relayout while retaining its connection and pending UI operation owner.
+Rotation alone does not hand ownership to the background monitor or reload stores;
+actual background transitions and other configuration recreation keep their
+existing lifecycle and saved-state paths.
 The status wall measures the available viewport, chooses rows/columns by tile
 aspect ratio and fits every Chat without scrolling. Compact tiles open a detail
 dialog rather than reserving space for repeated buttons.
@@ -274,7 +286,8 @@ arguments override local network configuration for its backing HTTP server.
 EOF shutdown gives its wrapper/native process time to exit normally.
 
 Shared renaming uses `chat.rename`, serialized against prompts/config/session
-changes. Qwen's ACP `renameSession` extension is reused on its owning live
+changes. Native Copilot uses name set/get confirmation as described above.
+Qwen's ACP `renameSession` extension is reused on its owning live
 process, or a temporary initialized process for a closed session. Only explicit
 method-not-found selects the Bridge fallback; other errors remain failures.
 `session_titles` stores aliases by agent/canonical workspace/session separately

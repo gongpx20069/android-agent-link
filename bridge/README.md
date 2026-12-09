@@ -70,7 +70,8 @@ Provider naming surfaces were checked against the integration baselines:
 | Kimi Code 2.1.1 | No rename handler in its ACP server | Bridge alias |
 | DeepSeek Harness 0.1.7-rc.2 | No rename handler in its ACP server | Bridge alias |
 | OpenCode 1.18.35 | ACP has list/load/resume but no naming RPC; its HTTP API is separate | Bridge alias |
-| Copilot CLI (SDK 2.0.1 / ACP compatibility) | Native naming is not wired into the Bridge adapter | Bridge alias |
+| Copilot CLI (SDK 2.0.1) | SDK `session.name.set` / `session.name.get` | Set the native name and confirm readback; closed sessions resume without pending work, then release |
+| Copilot CLI (ACP compatibility) | No naming RPC in this integration | Bridge alias |
 
 Source references: [Qwen official ACP client](https://github.com/QwenLM/qwen-code/blob/v0.24.6/packages/vscode-ide-companion/src/services/acpConnection.ts),
 [Claude pinned adapter](https://github.com/agentclientprotocol/claude-agent-acp/blob/v0.81.2/src/acp-agent.ts),
@@ -86,6 +87,10 @@ survive Chat deletion, and are reused when importing/resuming the same session.
 An unbound Chat can be named without starting an agent; the alias attaches to its
 first session. Renaming does not migrate context or change the Chat/session ID.
 Names are limited to 256 UTF-16 code units without line breaks/control characters.
+Bound native Copilot sessions follow the stricter provider limit of 100 UTF-16
+units and its naming validation. Update/restart the Server to enable native
+Copilot renaming; an old CLI lacking the RPC reports an error instead of
+silently claiming a native rename succeeded.
 
 Fallback names apply inside AgentLink, not a promise to change a separately
 running vendor TUI or its files. Provider errors/timeouts remain visible; a native

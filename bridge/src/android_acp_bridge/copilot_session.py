@@ -532,6 +532,22 @@ class CopilotAgentSession(AcpAgentSession):
         self._run(self._refresh_options())
         return self.config_option_updates()
 
+    def rename(self, title: str) -> bool:
+        from copilot.rpc import NameSetRequest
+
+        self._require_idle()
+        if not title.strip() or len(title) > 100:
+            raise AcpAgentError("Copilot session names must contain 1-100 characters.")
+
+        async def change() -> None:
+            await self._native.rpc.name.set(NameSetRequest(name=title))
+            confirmed = await self._native.rpc.name.get()
+            if confirmed.name != title:
+                raise AcpAgentError("Copilot did not confirm the requested session name. Refresh before retrying.")
+
+        self._run(change())
+        return True
+
     def list_sessions(self, workspace_path: str) -> list[dict[str, Any]]:
         from copilot.client import SessionListFilter
 

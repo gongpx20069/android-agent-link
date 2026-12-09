@@ -445,9 +445,11 @@ Use `/rename <new name>` on the phone or interactive Server to name the current
 Chat. Android's command menu also opens a name editor. Finish active/queued tasks
 and session changes first. The confirmed name appears on both ends and in
 AgentLink's saved-session pickers, survives restart/reconnect, and is not undone
-by an older catalog response. Qwen's native naming RPC is reused; other current
-providers use Bridge-owned aliases (their separate vendor UI may retain its own
-name). See [provider details](../bridge/README.md#session-renaming).
+by an older catalog response. Native Copilot updates the original session name
+and confirms it by reading it back; bound Copilot names have a 100-character
+provider limit. Qwen's native naming RPC is also reused. ACP-only Copilot and
+other current providers use Bridge-owned aliases (their separate vendor UI may
+retain its own name). See [provider details](../bridge/README.md#session-renaming).
 This feature needs updated **App and Bridge**.
 
 The bridge persists the shared catalog and a bounded

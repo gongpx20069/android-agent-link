@@ -43,12 +43,19 @@ class FakeNative:
         self.set_model = AsyncMock()
         self.get_events = AsyncMock(return_value=[])
         self.rpc = SimpleNamespace(
+            name=SimpleNamespace(
+                set=AsyncMock(side_effect=self._set_name),
+                get=AsyncMock(return_value=SimpleNamespace(name=None)),
+            ),
             model=SimpleNamespace(get_current=AsyncMock(return_value=SimpleNamespace(model_id="preserved-model"))),
             permissions=SimpleNamespace(
                 get_mode=AsyncMock(return_value=SimpleNamespace(mode=SimpleNamespace(value="manual"))),
                 set_mode=AsyncMock(side_effect=self._set_permission_mode),
             ),
         )
+
+    async def _set_name(self, request):
+        self.rpc.name.get.return_value = SimpleNamespace(name=request.name)
 
     async def _set_permission_mode(self, request):
         self.rpc.permissions.get_mode.return_value = SimpleNamespace(mode=request.mode)
@@ -105,6 +112,67 @@ class NativeSessionTests(unittest.TestCase):
         thread.start()
         self.assertTrue(self.native.sent.wait(3))
         return thread, result
+
+    def test_native_rename_confirms_provider_name_without_prompt_or_session_replacement(self):
+        manager = AcpAgentManager(copilot_transport="sdk")
+        manager._set_session("chat", self.session)
+        self.assertTrue(manager.rename_session("chat", "copilot-cli", str(Path.cwd()), "native-session", "Phone name"))
+        self.assertEqual(self.native.rpc.name.set.await_args.args[0].to_dict(), {"name": "Phone name"})
+        self.native.rpc.name.get.assert_awaited_once()
+        self.native.send.assert_not_awaited()
+        self.client.resume_session.assert_not_awaited()
+        with self.assertRaisesRegex(AcpAgentError, "Session changed"):
+            manager.rename_session("chat", "copilot-cli", str(Path.cwd()), "different", "Wrong session")
+        self.assertEqual(self.native.rpc.name.set.await_count, 1)
+
+    def test_closed_native_session_rename_resumes_without_pending_work_and_closes_client(self):
+        manager = AcpAgentManager(copilot_transport="sdk")
+        self.assertTrue(manager.rename_session("chat", "copilot-cli", str(Path.cwd()), "native-session", "Restored name"))
+        self.assertFalse(self.client.resume_session.await_args.kwargs["continue_pending_work"])
+        self.native.send.assert_not_awaited()
+        self.native.get_events.assert_not_awaited()
+        self.client.stop.assert_awaited_once()
+        self.assertEqual(self.native.rpc.name.get.return_value.name, "Restored name")
+
+    def test_native_rename_failures_do_not_publish_alias_success(self):
+        manager = AcpAgentManager(copilot_transport="sdk")
+        manager._set_session("chat", self.session)
+        runtime = BridgeRuntime(BridgeConfig(), PairingStore(), agent_manager=manager)
+        self.addCleanup(runtime.shared.close)
+        runtime.shared.register({"chatId": "chat", "agentId": "copilot-cli", "workspacePath": str(Path.cwd()),
+                                 "sessionId": "native-session", "chatTitle": "Original"})
+        def rename(title):
+            return runtime.websocket_responses({"type": "control.request", "requestId": "rename",
+                                               "action": "chat.rename", "chatId": "chat", "title": title})[0]
+        for error in (RuntimeError("Method not found"), RuntimeError("denied")):
+            self.native.rpc.name.set.side_effect = error
+            result = rename("New name")
+            self.assertEqual(result["code"], "PROVIDER_ERROR")
+            self.assertEqual(runtime.shared.chat("chat")["chatTitle"], "Original")
+        self.native.rpc.name.set.side_effect = None
+        self.native.rpc.name.get.return_value = SimpleNamespace(name="Not applied")
+        self.assertEqual(rename("Requested")["code"], "PROVIDER_ERROR")
+        self.assertEqual(runtime.shared.chat("chat")["chatTitle"], "Original")
+        with self.assertRaisesRegex(AcpAgentError, "1-100"):
+            manager.rename_session("chat", "copilot-cli", str(Path.cwd()), "native-session", "x" * 101)
+        self.native.rpc.name.set.side_effect = self.native._set_name
+        confirmed = rename("Confirmed native name")
+        self.assertEqual(confirmed["status"], "ok")
+        self.assertTrue(confirmed["data"]["providerRenamed"])
+        self.assertEqual(confirmed["data"]["chat"]["chatTitle"], "Confirmed native name")
+        self.assertEqual(self.native.rpc.name.get.return_value.name, "Confirmed native name")
+        self.native.send.assert_not_awaited()
+
+    def test_native_rename_is_blocked_during_foreground_background_and_scheduled_work(self):
+        for field, value in (("_active", True), ("_work_pending", True), ("_schedules", {1: True})):
+            previous = getattr(self.session, field)
+            try:
+                setattr(self.session, field, value)
+                with self.assertRaises(AcpAgentError):
+                    self.session.rename("Busy name")
+            finally:
+                setattr(self.session, field, previous)
+        self.native.rpc.name.set.assert_not_awaited()
 
     def immediate_runtime(self):
         manager = AcpAgentManager(copilot_transport="sdk")

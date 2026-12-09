@@ -47,6 +47,9 @@
   landscape action. Restore the prior orientation policy outside the foreground
   Dashboard. Use distinct pastel status blocks with readable status labels;
   update highlights must preserve the status background color.
+  Portrait/landscape changes must relayout without tearing down the foreground
+  connection owner or losing the selected chat and unsent draft; real background
+  monitoring and unrelated Activity recreation remain supported.
   Use static status strips, not invented progress percentages. Sort approval
   first, then failed/interrupted, stale/unconfirmed, idle and finally working;
   preserve catalog order within each priority group.
@@ -87,6 +90,9 @@
   overlay session-picker names, and reject stale catalog/replay title revisions.
   Renaming is an idle-only metadata operation, not a model prompt. The Android
   command menu also offers a name editor with visible errors and submitting state.
+  Bound native Copilot chats must update the original Copilot session name through
+  the SDK and confirm it before reporting success, not silently update only a
+  Bridge alias. Copilot's 100-character naming limit and native RPC errors remain explicit.
 
 ## Compact chat input
 
