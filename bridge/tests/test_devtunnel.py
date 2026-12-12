@@ -4,10 +4,12 @@ import subprocess
 import io
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from android_acp_bridge import devtunnel
 from android_acp_bridge.devtunnel import (
     _TunnelOutput,
     DevTunnelAuthError,
@@ -24,11 +26,95 @@ from android_acp_bridge.devtunnel import (
     parse_list_tunnel_ids,
     parse_tunnel_id,
     setup_devtunnel,
+    start_devtunnel_host,
     to_websocket_endpoint,
 )
 
 
 class DevTunnelTests(unittest.TestCase):
+    def launch_host_scripts(self, *scripts: str):
+        popen = subprocess.Popen
+        scripts = iter(scripts)
+
+        def launch(command, **kwargs):
+            self.assertEqual(command, ["devtunnel", "host", "agentlink.jpe1"])
+            return popen([sys.executable, "-u", "-c", next(scripts)], **kwargs)
+
+        return patch.object(devtunnel.subprocess, "Popen", side_effect=launch)
+
+    def test_cli_relay_reconnect_does_not_replace_healthy_host(self):
+        script = (
+            "print('https://agentlink-4317.jpe1.devtunnels.ms')\n"
+            "print('Connection to host tunnel relay closed. Reconnecting.')\n"
+            "print('Connection to host tunnel relay restored.')\n"
+            "import time; time.sleep(30)"
+        )
+        restored = threading.Event()
+        with (
+            self.launch_host_scripts(script) as launch,
+            patch.object(devtunnel, "print", create=True,
+                         side_effect=lambda line, **_kwargs: "relay restored" in line and restored.set()),
+        ):
+            host = start_devtunnel_host(cli_path="devtunnel", tunnel_id="agentlink.jpe1", local_port=4317,
+                                       connect_token="private", startup_timeout_seconds=5)
+            try:
+                self.assertTrue(restored.wait(5))
+                self.assertTrue(host._supervisor.is_alive())
+            finally:
+                host.stop()
+            self.assertEqual(launch.call_count, 1)
+
+    def test_fatal_reconnect_error_restarts_only_host_at_same_endpoint(self):
+        ready = "print('https://agentlink-4317.jpe1.devtunnels.ms', flush=True)\n"
+        fail = (
+            "print('Connection to host tunnel relay closed. Reconnecting.')\n"
+            "import time; time.sleep(0.5)\n"
+            "print('devtunnel: Error connecting host tunnel session: Not authorizedUnauthorized. "
+            "Refreshing tunnel access token failed')\n"
+            "time.sleep(30)"
+        )
+        restored = threading.Event()
+
+        def report(line, **_kwargs):
+            if "restarted at the same endpoint" in line:
+                restored.set()
+
+        with (
+            self.launch_host_scripts(ready + fail, ready + "import time; time.sleep(30)") as launch,
+            patch.object(devtunnel, "HOST_RETRY_DELAYS", (0,)),
+            patch.object(devtunnel, "print", side_effect=report, create=True),
+        ):
+            host = start_devtunnel_host(cli_path="devtunnel", tunnel_id="agentlink.jpe1", local_port=4317,
+                                       connect_token="existing-connect-token", startup_timeout_seconds=5)
+            try:
+                self.assertTrue(restored.wait(5))
+                self.assertEqual(launch.call_count, 2)
+                self.assertEqual(host.config.connect_token, "existing-connect-token")
+            finally:
+                host.stop()
+            self.assertEqual(launch.call_count, 2)
+
+    def test_unauthorized_replacement_stops_retrying_and_prints_login_command(self):
+        ready = "print('https://agentlink-4317.jpe1.devtunnels.ms')\n"
+        lines = []
+        with (
+            self.launch_host_scripts(
+                ready + "import time; time.sleep(0.5)",
+                "print('devtunnel: Error connecting host tunnel session: Not authorized')",
+            ) as launch,
+            patch.object(devtunnel, "HOST_RETRY_DELAYS", (0, 0, 0)),
+            patch.object(devtunnel, "print", side_effect=lambda line, **_kwargs: lines.append(line), create=True),
+        ):
+            host = start_devtunnel_host(cli_path="devtunnel", tunnel_id="agentlink.jpe1", local_port=4317,
+                                       connect_token="private", startup_timeout_seconds=5)
+            try:
+                host._supervisor.join(timeout=5)
+                self.assertFalse(host._supervisor.is_alive())
+                self.assertEqual(launch.call_count, 2)
+                self.assertTrue(any('user login -d' in line for line in lines))
+            finally:
+                host.stop()
+
     def test_window_waits_are_counted_across_channels_without_hiding_other_errors(self):
         lines = []
         now = [0.0]
@@ -317,7 +403,7 @@ agentlink-cpc-peixi-3hwbj.jpe1      0                                           
         self.assertEqual(commands, [["devtunnel", "token", "agentlink", "--scopes", "connect"]])
 
     def test_ensure_devtunnel_cli_uses_local_tool(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(devtunnel.os.environ, {"LOCALAPPDATA": ""}):
             bridge_root = Path(temp_dir)
             local_cli = bridge_root / ".tools" / ("devtunnel.exe" if sys.platform == "win32" else "devtunnel")
             local_cli.parent.mkdir()
@@ -325,8 +411,8 @@ agentlink-cpc-peixi-3hwbj.jpe1      0                                           
 
             self.assertEqual(ensure_devtunnel_cli(bridge_root, command_exists=lambda _command: None), str(local_cli.resolve()))
 
-    def test_ensure_devtunnel_cli_prefers_repo_root_tool(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
+    def test_ensure_devtunnel_cli_uses_repo_root_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(devtunnel.os.environ, {"LOCALAPPDATA": ""}):
             repo_root = Path(temp_dir)
             bridge_root = repo_root / "bridge"
             bridge_root.mkdir()
@@ -335,18 +421,23 @@ agentlink-cpc-peixi-3hwbj.jpe1      0                                           
 
             self.assertEqual(ensure_devtunnel_cli(bridge_root, command_exists=lambda _command: None), str(repo_cli.resolve()))
 
-    def test_ensure_devtunnel_cli_prefers_repo_root_over_path(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
+    def test_ensure_devtunnel_cli_prefers_installed_tool_over_repo_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(devtunnel.os.environ, {"LOCALAPPDATA": ""}):
             repo_root = Path(temp_dir)
             bridge_root = repo_root / "bridge"
             bridge_root.mkdir()
             repo_cli = repo_root / ("devtunnel.exe" if sys.platform == "win32" else "devtunnel")
             repo_cli.write_text("", encoding="utf-8")
 
-            self.assertEqual(
-                ensure_devtunnel_cli(bridge_root, command_exists=lambda _command: "devtunnel.exe"),
-                str(repo_cli.resolve()),
-            )
+            path_cli = repo_root / "bin" / repo_cli.name
+            self.assertEqual(ensure_devtunnel_cli(bridge_root, command_exists=lambda _command: str(path_cli)),
+                             str(path_cli))
+            installed = repo_root / "AgentLink" / "Tools" / "devtunnel.exe"
+            installed.parent.mkdir(parents=True)
+            installed.touch()
+            with patch.object(devtunnel.sys, "platform", "win32"), patch.dict(devtunnel.os.environ, {"LOCALAPPDATA": temp_dir}):
+                self.assertEqual(ensure_devtunnel_cli(bridge_root, command_exists=lambda _command: str(path_cli)),
+                                 str(installed.resolve()))
 
 
 if __name__ == "__main__":

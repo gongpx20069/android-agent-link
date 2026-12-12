@@ -97,6 +97,9 @@ The app and bridge should make agent behavior auditable:
 
 ## Documentation Update Rules
 
+Document the current implementation, not its change history. Remove superseded
+design text. Keep user-facing READMEs concise and focused on what to do.
+
 Update docs whenever behavior changes:
 
 - Product behavior: update `docs/product-requirements.md`.

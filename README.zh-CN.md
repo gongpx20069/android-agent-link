@@ -52,6 +52,7 @@ python -m venv .venv
 如有 Dev Tunnels 登录提示，按终端说明完成登录。默认使用私有认证连接，
 **无需开放入站防火墙端口，手机也无需额外安装 VPN App**。
 保持电脑唤醒，并让这个终端继续运行。
+若 Dev Tunnels 报 `Unauthorized`，先用原账号重新登录，再重启 Server；详见[连接排查](bridge/README.md#dev-tunnels-troubleshooting)。
 
 - `start` 默认同时启动本机 Web 工作台。打开输出的本机网址并输入 Web 访问码即可。
   只需要后台 Server 时，使用 `start --no-web`。

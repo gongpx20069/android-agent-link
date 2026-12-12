@@ -54,6 +54,7 @@ Already installed? Only the last command is needed on subsequent starts.
 Follow the Dev Tunnels sign-in prompt if shown. The default connection is private
 and authenticated: **no inbound firewall ports or extra VPN app on your phone**.
 Keep the computer awake and this terminal running.
+If Dev Tunnels reports `Unauthorized`, see [connection troubleshooting](bridge/README.md#dev-tunnels-troubleshooting).
 
 - `start` also enables the local Web workspace. Open its printed loopback URL
   and enter the Web access code. Use `start --no-web` for Server-only operation.

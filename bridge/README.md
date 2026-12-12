@@ -425,38 +425,16 @@ Use `requirements-all.txt` instead of `requirements.txt` to install every option
 
 ### Microsoft Dev Tunnels (recommended and default)
 
-The updated Android app can discover the bridge without a QR code when both use
-the same account. For GitHub login on both sides:
+Android can find the bridge when both use the same account. For GitHub:
 
 ```powershell
 python .\run.py start --devtunnel-login github
 ```
 
-On the phone, sign in with GitHub from Machines, choose the computer, and compare
-the six-digit confirmation code. Enter `y` or `yes` at the `[y/N]` prompt to
-approve; Enter, `n`, or any other input declines. Do not type the numeric code.
-Keep the console available for first pairing. QR scanning remains available.
-For Microsoft, use `--devtunnel-login microsoft` on the computer and Microsoft
-sign-in on the phone. The corrected explicit delegated scope has passed real
-personal-account authorization and tunnel-list API access. Users do not need to
-register an application. Live token refresh, connect-token issuance and complete
-phone pairing/connection still need verification; GitHub also remains unverified
-end to end. Use QR pairing if account discovery is unavailable.
-Omit the flag to reuse the CLI's current account on later starts.
-
-Default tunnel IDs now include a hostname-derived suffix. Use `--devtunnel-id
-agentlink` to retain an older installation's fixed tunnel ID if needed. New
-discovery metadata labels the tunnel and port; it never enables anonymous access.
-
-```powershell
-android-acp-bridge start
-```
-
-The recommended transport creates a private authenticated Microsoft Dev Tunnel.
-Android does not need a Tailscale or ZeroTier app. Account pairing resolves fresh
-connect credentials while authorized; QR pairing stores the short-lived relay
-authorization header supplied by the bridge. See **Microsoft Dev Tunnels private
-relay details** below for login behavior and options.
+On Android, sign in from **Machines**, choose the computer, compare the six-digit
+code, then enter `y` at the computer's prompt. For Microsoft accounts, use
+`--devtunnel-login microsoft`. Omit the flag to reuse the current login, or use
+the startup QR code instead. The tunnel is private; Android needs no VPN app.
 
 Device authentication survives restarts. Production stores only device-token hashes
 in `%LOCALAPPDATA%\AgentLink\device-tokens.json` on Windows, or
@@ -492,87 +470,17 @@ If Windows reports `组织策略正在阻止安装` / installer exit code `1625`
 
 The bridge does not bind a workspace at startup. A workspace is chosen when creating a new chat in Android. Enter the remote absolute project path in the New Chat form; that value becomes the chat workspace and will map to ACP `cwd` when agent-session execution is connected.
 
-### Microsoft Dev Tunnels private relay details
+### Dev Tunnels troubleshooting
 
-This is the recommended connection method, not just a fallback for blocked VPN
-tools. It avoids a companion networking app on Android. Do not enable anonymous
-Dev Tunnel access.
-
-With conda:
-
-```powershell
-conda activate android-acp-bridge
-devtunnel user login -d
-android-acp-bridge start --transport devtunnel
-```
-
-What it does:
-
-1. Finds `devtunnel` on `PATH`, or downloads `bridge\.tools\devtunnel.exe` on Windows.
-2. Starts `devtunnel user login -d` if login is required.
-3. Creates or reuses a machine-specific `agentlink-<hostname>-<hash>` tunnel.
-4. Adds the bridge port with HTTP forwarding if needed.
-5. Issues a short-lived `connect` token.
-6. Starts `devtunnel host <tunnel-id>` as a child process.
-7. Starts the local bridge listener.
-8. Prints an AgentLink QR/link containing the Dev Tunnel `wss://` endpoint and `X-Tunnel-Authorization` header.
-
-If tunnel creation fails with `Unauthorized tunnel creation access: Anonymous does not have 'create' access scope`, the Dev Tunnel CLI is still anonymous or lacks access. Run:
-
-```powershell
-devtunnel user login -d
-```
-
-If `devtunnel` is not on PATH and the bridge downloaded its private copy, run:
-
-```powershell
-.\bridge\.tools\devtunnel.exe user login -d
-```
-
-Then retry the bridge command. The bridge reports this as a setup error instead of printing a Python traceback.
-
-`Login token expired.` means the Dev Tunnel CLI login must be renewed, not the
-GitHub release login. Run `user login -d` with the same CLI executable used by
-the bridge, then start the bridge again. A repository-root `devtunnel.exe` takes
-precedence over PATH and `bridge\.tools\devtunnel.exe`; authentication errors print
-the resolved executable's login command. Failures during show/list/create, port
-setup, or connect-token issuance stop setup without falling back to anonymous
-access or treating an authentication failure as a missing tunnel.
-
-Optional overrides:
-
-```powershell
-android-acp-bridge start --transport devtunnel --devtunnel-id my-agentlink
-android-acp-bridge start --transport devtunnel --devtunnel-cli C:\tools\devtunnel.exe
-```
-
-If tunnel creation fails with `Conflict with existing entity`, the tunnel ID is already taken but not visible to your account. Retry with a unique ID:
-
-```powershell
-android-acp-bridge start --transport devtunnel --devtunnel-id agentlink-<yourname>-<devbox>
-```
-
-For QR pairing, Android stores the relay header per machine and sends it on
-pairing, HTTP, and WebSocket requests to that machine. Re-run the bridge and
-re-scan when that token expires. Account-paired connections instead request fresh
-connect tokens through the signed-in account; identity credentials are never
-sent to the bridge. Revoked or expired login may still require interactive
-sign-in, and phone login does not keep the computer's tunnel host alive.
-
-Manual debugging flow:
-
-If you need to run `devtunnel host` yourself, start the AgentLink bridge separately with the relay endpoint and connect token:
-
-```powershell
-android-acp-bridge start `
-  --allow-non-tailscale `
-  --host 127.0.0.1 `
-  --port 4317 `
-  --pairing-endpoint wss://<copied-devtunnel-host> `
-  --connection-header "X-Tunnel-Authorization=tunnel <connect-token>"
-```
-
-Why `--pairing-endpoint` matters: the pairing token is created by the running bridge process. Do not use the standalone `pairing` command for the active Dev Tunnel server, because it creates a separate one-off token that the running server will not recognize.
+- **Relay disconnected:** let the CLI reconnect. If it fails, Bridge retries the
+  tunnel without stopping agent tasks.
+- **Unauthorized:** run the printed login command with the original tunnel account
+  (`--github` or `--entra`). After running tasks finish, restart Bridge with the
+  same tunnel ID. Do not delete the tunnel or enable anonymous access.
+- **Outdated CLI:** [install the latest version](https://learn.microsoft.com/en-us/azure/developer/dev-tunnels/get-started)
+  and use `start --devtunnel-cli <path>` to select it explicitly.
+- **Phone still rejected after the tunnel recovers:** reconnect through account
+  discovery, or scan a fresh QR code if the phone's relay token expired.
 
 ### Localhost/manual testing
 

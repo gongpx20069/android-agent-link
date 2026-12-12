@@ -751,6 +751,11 @@ is outside this gate. Log-level filtering never changes Android event delivery.
 
 ### Recovery and ownership
 
+Bridge supervises the Dev Tunnels child separately from the local listener and
+agent runtime. CLI-managed reconnects do not trigger replacement. A child exit
+or terminal host connection failure triggers bounded replacement at the original
+endpoint; authorization failure during replacement requires interactive sign-in.
+
 Persistent chat channels are implemented. One-shot requests remain for bounded
 discovery, history and configuration operations.
 

@@ -40,19 +40,13 @@ python .\bridge\run.py start --devtunnel-login microsoft
 
 Without `--devtunnel-login`, startup reuses the current CLI account. Tunnel and
 port metadata are labelled `agentlink`, without enabling anonymous access.
-Default tunnel IDs are now deterministic per hostname (`agentlink-<host>-<hash>`)
-so different computers do not contend for a single `agentlink` tunnel. Existing
-users can pass `--devtunnel-id agentlink` to retain their prior address, or select
-the new computer entry and pair again; old tunnels are not deleted automatically.
+Default tunnel IDs are deterministic per hostname (`agentlink-<host>-<hash>`).
+Use `--devtunnel-id` to keep the same address when using a custom ID.
 
 Multiple computers can use the same Microsoft or GitHub account. Each needs its
 own tunnel ID and running bridge; computers with the same hostname must explicitly
 choose different `--devtunnel-id` values. Do not use the legacy `agentlink` ID on
-both. The phone enumerates all regions and checks regional details when a global
-list entry omits bridge ports. A live CLI check found a tunnel with zero ports in
-`devtunnel list` but an active 4317 HTTP port in `devtunnel show <id>`; the list
-summary alone must not exclude that computer. Update Android and press Find again
-if an older app shows only one computer.
+both. The phone checks regional details when a global tunnel list omits bridge ports.
 
 The phone lists discovered computers, requests pairing, and shows a six-digit
 confirmation code. The developer compares it with the bridge console and enters
@@ -108,7 +102,19 @@ login token is still valid. Authentication failures during tunnel lookup,
 creation, port setup, or connect-token issuance stop startup with an explicit
 login command using the resolved CLI path. They must not be treated as a missing
 tunnel or fall back to anonymous access. The user signs in again and restarts
-the bridge; this does not add continuous token renewal.
+the bridge. `--devtunnel-cli` overrides all discovered executables. On Windows
+the Bridge checks `%LOCALAPPDATA%\AgentLink\Tools\devtunnel.exe` before PATH;
+repository and Bridge tool copies are fallbacks.
+
+### `devtunnel_hosting`
+
+The CLI handles transient relay disconnects. If the subprocess exits or reports
+a terminal host connection failure, Bridge retries the child at the same tunnel
+ID with bounded backoff. The local listener and agent tasks stay running.
+Recovery must return the original endpoint; it does not modify device grants or
+renew client-side connect credentials. If a fresh child reports unauthorized,
+recovery stops and prints the sign-in command. Sign in with the original account
+and restart Bridge after running tasks finish.
 
 ### `tailscale_cli_missing`
 

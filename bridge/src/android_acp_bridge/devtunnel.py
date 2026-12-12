@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import hashlib
+import os
 import socket
 import shutil
 import subprocess
@@ -16,6 +17,8 @@ from typing import Callable, Protocol, TextIO
 
 DEV_TUNNEL_DOWNLOAD_URL_WINDOWS_X64 = "https://aka.ms/TunnelsCliDownload/win-x64"
 DEFAULT_TUNNEL_ID = "agentlink"
+HOST_RETRY_DELAYS = (1, 3, 10)
+HOST_STABLE_SECONDS = 60
 WINDOW_WAIT_PATTERN = re.compile(
     r"ClientSSH: SshChannel\(Type: forwarded-tcpip, Id: (\d+), RemoteId: (\d+)\) "
     r"send window is full\. Waiting for window adjustment before sending\."
@@ -68,8 +71,22 @@ class DevTunnelConfig:
 @dataclass
 class DevTunnelHost:
     config: DevTunnelConfig
+    _stopping: threading.Event
+    _supervisor: threading.Thread
+
+    def stop(self) -> None:
+        self._stopping.set()
+        self._supervisor.join()
+
+
+@dataclass
+class _HostProcess:
     process: subprocess.Popen[str]
     output_thread: threading.Thread
+    changed: threading.Event
+    https_url: str | None = None
+    failed: bool = False
+    unauthorized: bool = False
 
     def stop(self) -> None:
         if self.process.poll() is None:
@@ -102,9 +119,13 @@ class DevTunnelConflictError(RuntimeError):
 
 
 def _has_auth_error(result: subprocess.CompletedProcess[str]) -> bool:
-    output = (result.stdout + "\n" + result.stderr).lower()
+    return _contains_auth_error(result.stdout + "\n" + result.stderr)
+
+
+def _contains_auth_error(output: str) -> bool:
+    output = output.lower()
     return any(marker in output for marker in (
-        "token expired", "token has expired", "unauthorized", "anonymous",
+        "token expired", "token has expired", "unauthorized", "not authorized", "anonymous",
         "not permitted", "not authenticated", "authentication required", "not logged in",
     ))
 
@@ -148,9 +169,10 @@ def ensure_devtunnel_cli(
     runner: CommandRunner = default_runner,
     command_exists: CommandExists = shutil.which,
 ) -> str:
-    repo_cli = bridge_root.parent / ("devtunnel.exe" if sys.platform == "win32" else "devtunnel")
-    if repo_cli.exists():
-        return str(repo_cli.resolve())
+    if sys.platform == "win32" and (local_app_data := os.getenv("LOCALAPPDATA")):
+        installed_cli = Path(local_app_data) / "AgentLink" / "Tools" / "devtunnel.exe"
+        if installed_cli.is_file():
+            return str(installed_cli.resolve())
 
     existing = command_exists("devtunnel")
     if existing:
@@ -161,6 +183,10 @@ def ensure_devtunnel_cli(
         if cwd_cli.exists():
             return str(cwd_cli.resolve())
         return existing
+
+    repo_cli = bridge_root.parent / ("devtunnel.exe" if sys.platform == "win32" else "devtunnel")
+    if repo_cli.is_file():
+        return str(repo_cli.resolve())
 
     local_cli = bridge_root / ".tools" / ("devtunnel.exe" if sys.platform == "win32" else "devtunnel")
     if local_cli.exists():
@@ -260,6 +286,106 @@ def issue_connect_token(cli_path: str, tunnel_id: str, runner: CommandRunner = d
     return parse_connect_token(token.stdout)
 
 
+def _launch_host(cli_path: str, tunnel_id: str, local_port: int) -> _HostProcess:
+    process = subprocess.Popen(
+        [cli_path, "host", tunnel_id],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+    def drain_output(stream: TextIO) -> None:
+        output = _TunnelOutput(lambda text: print(text, flush=True))
+        try:
+            with stream:
+                for line in stream:
+                    output.line(line)
+                    if line.strip().lower().startswith("devtunnel: error connecting host tunnel session:"):
+                        host.unauthorized |= _contains_auth_error(line)
+                        host.failed = True
+                        host.changed.set()
+                    elif host.https_url is None:
+                        parsed = parse_host_url(line, local_port)
+                        if parsed is not None:
+                            host.https_url = parsed
+                            host.changed.set()
+        finally:
+            output.flush()
+            host.failed = True
+            host.changed.set()
+
+    assert process.stdout is not None
+    output_thread = threading.Thread(target=drain_output, args=(process.stdout,), daemon=True)
+    host = _HostProcess(process, output_thread, threading.Event())
+    output_thread.start()
+    return host
+
+
+def _wait_for_host(host: _HostProcess, cli_path: str, stopping: threading.Event, timeout: float) -> str:
+    deadline = time.monotonic() + timeout
+    while not stopping.is_set():
+        if host.failed:
+            if host.unauthorized:
+                raise DevTunnelAuthError(_login_guidance(cli_path))
+            raise RuntimeError("Dev Tunnel host disconnected before it became ready.")
+        if host.https_url is not None:
+            return host.https_url
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        host.changed.wait(min(0.25, remaining))
+    raise RuntimeError("Dev Tunnel host did not become ready.")
+
+
+def _supervise_host(
+    host: _HostProcess, config: DevTunnelConfig, stopping: threading.Event, timeout: float,
+) -> None:
+    attempts = 0
+    ready_since = time.monotonic()
+    try:
+        while not stopping.is_set():
+            if not host.failed and host.process.poll() is None:
+                stopping.wait(0.25)
+                continue
+            host.stop()
+            if stopping.is_set():
+                return
+            if time.monotonic() - ready_since >= HOST_STABLE_SECONDS:
+                attempts = 0
+            while attempts < len(HOST_RETRY_DELAYS):
+                delay = HOST_RETRY_DELAYS[attempts]
+                attempts += 1
+                print(f"Dev Tunnel host disconnected; restarting in {delay}s. Bridge stays running.", flush=True)
+                if stopping.wait(delay):
+                    return
+                try:
+                    host = _launch_host(config.cli_path, config.tunnel_id, config.local_port)
+                    if _wait_for_host(host, config.cli_path, stopping, timeout) != config.https_url:
+                        host.stop()
+                        print("Dev Tunnel endpoint changed. Restart the Bridge to use the new endpoint.", flush=True)
+                        return
+                except DevTunnelAuthError as exc:
+                    print(str(exc), flush=True)
+                    return
+                except (OSError, RuntimeError):
+                    host.stop()
+                    if stopping.is_set():
+                        return
+                    continue
+                ready_since = time.monotonic()
+                print("Dev Tunnel host restarted at the same endpoint.", flush=True)
+                break
+            else:
+                print("Dev Tunnel recovery exhausted. Bridge stays running; check the tunnel CLI and restart the Bridge.",
+                      flush=True)
+                return
+    finally:
+        host.stop()
+
+
 def start_devtunnel_host(
     *,
     cli_path: str,
@@ -268,46 +394,13 @@ def start_devtunnel_host(
     connect_token: str,
     startup_timeout_seconds: int = 60,
 ) -> DevTunnelHost:
-    process = subprocess.Popen(
-        [cli_path, "host", tunnel_id],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
-    )
-    if process.stdout is None:
-        raise RuntimeError("Failed to capture devtunnel host output.")
-
-    ready = threading.Event()
-    state: dict[str, str | None] = {"https_url": None}
-
-    def drain_output(stream: TextIO) -> None:
-        output = _TunnelOutput(lambda text: print(text, flush=True))
-        try:
-            for line in stream:
-                output.line(line)
-                if state["https_url"] is None:
-                    parsed = parse_host_url(line, local_port)
-                    if parsed is not None:
-                        state["https_url"] = parsed
-                        ready.set()
-        finally:
-            output.flush()
-
-    output_thread = threading.Thread(target=drain_output, args=(process.stdout,), daemon=True)
-    output_thread.start()
-
-    if not ready.wait(startup_timeout_seconds):
-        if process.poll() is not None:
-            raise RuntimeError(f"devtunnel host exited before printing a tunnel URL, code {process.returncode}.")
-        process.terminate()
-        raise RuntimeError("Timed out waiting for devtunnel host to print a tunnel URL.")
-
-    https_url = state["https_url"]
-    if https_url is None:
-        raise RuntimeError("devtunnel host did not provide a tunnel URL.")
+    stopping = threading.Event()
+    host = _launch_host(cli_path, tunnel_id, local_port)
+    try:
+        https_url = _wait_for_host(host, cli_path, stopping, startup_timeout_seconds)
+    except BaseException:
+        host.stop()
+        raise
 
     config = DevTunnelConfig(
         cli_path=cli_path,
@@ -317,7 +410,12 @@ def start_devtunnel_host(
         https_url=https_url,
         websocket_endpoint=to_websocket_endpoint(https_url),
     )
-    return DevTunnelHost(config=config, process=process, output_thread=output_thread)
+    supervisor = threading.Thread(
+        target=_supervise_host, args=(host, config, stopping, startup_timeout_seconds),
+        name="devtunnel-supervisor", daemon=True,
+    )
+    supervisor.start()
+    return DevTunnelHost(config, stopping, supervisor)
 
 
 def setup_devtunnel(
