@@ -817,6 +817,35 @@ class NativeSessionTests(unittest.TestCase):
         self.assertTrue(second.completed.wait(3))
         self.assertEqual([e["operationId"] for e in emitted if e["type"] == "operation.done"], ["first", "second"])
 
+    def test_history_recovery_waits_for_background_and_schedules_without_resetting_journal(self):
+        runtime, emitted, send = self.background_runtime()
+        send("first")
+        self.assertTrue(self.native.sent.wait(3))
+        self.native.emit("session.schedule_created", id=7, at="later")
+        self.native.emit("assistant.idle")
+        wait_until(lambda: runtime._chat_status.get("chat") == "idle")
+        request = {"type": "session.loadRecent", "chatId": "chat", "agentId": "copilot-cli",
+                   "workspacePath": str(Path.cwd()), "sessionId": "native-session"}
+        generation = runtime.shared.chat("chat")["eventGeneration"]
+        response = runtime.websocket_responses(request)[0]
+        self.assertEqual(response["errorCode"], "session_busy")
+        self.assertEqual(runtime.shared.chat("chat")["eventGeneration"], generation)
+        self.native.get_events.assert_not_awaited()
+
+        self.native.emit("session.idle")
+        wait_until(lambda: not runtime._copilot_activity["chat"]["backgroundWork"])
+        self.assertEqual(runtime._copilot_activity["chat"]["scheduledTasks"], 1)
+        response = runtime.websocket_responses(request)[0]
+        self.assertEqual(response["errorCode"], "session_busy")
+        self.assertEqual(runtime.shared.chat("chat")["eventGeneration"], generation)
+        self.native.get_events.assert_not_awaited()
+
+        self.native.emit("session.schedule_cancelled", id=7)
+        wait_until(lambda: runtime._copilot_activity["chat"]["scheduledTasks"] == 0)
+        response = runtime.websocket_responses(request)[0]
+        self.assertNotIn("error", response)
+        self.native.get_events.assert_awaited_once()
+
     def test_scheduled_wakeup_is_session_scoped_and_cannot_finish_queued_user(self):
         runtime, emitted, send = self.background_runtime()
         send("schedule")

@@ -904,6 +904,12 @@ The older `session.load` request loads a selected session and streams ACP replay
 
 This is retained for debugging and low-level compatibility. Normal existing-session UX should use `session.loadRecent` instead so old replay does not stream into the visible timeline; the bridge scans ACP replay internally and returns only the latest visible message snapshot.
 
+`session.loadRecent` returns `errorCode: "session_busy"` while foreground or
+background work, scheduled tasks, approvals, or another session change are active.
+Clients must not interpret foreground `idle` as permission to replace history:
+keep listening for activity updates and defer recovery until background work and
+schedules have also cleared. Failed loads must not clear the history-gap marker.
+
 ### Set Config Option
 
 Android can ask the bridge to refresh current ACP session config options before opening built-in pickers such as `model` or `allow-all`:

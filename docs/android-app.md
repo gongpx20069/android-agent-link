@@ -187,8 +187,11 @@ passes through shared-catalog and foreground/background connection updates.
 No-replay session pickers are labelled explicitly. Context resume retains local
 messages, timeline and disk-pagination cursor, clears only provider history-page
 pointers, and marks a context boundary instead of replacing the transcript.
-Journal-gap recovery waits for authoritative idle, persists a missing-history
-warning and acknowledges the checkpoint without requesting unsupported replay.
+Journal-gap recovery waits for an authoritative idle status with no background
+work or schedules. A busy response keeps the live connection and defers the next
+attempt; other failures retain the gap until the user taps Retry. When history
+replay is unsupported, Android keeps saved messages, shows a gap warning, and
+acknowledges the checkpoint without requesting replay.
 
 ## Interaction review
 

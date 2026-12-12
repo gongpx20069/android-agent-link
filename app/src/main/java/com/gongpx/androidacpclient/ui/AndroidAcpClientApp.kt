@@ -134,6 +134,8 @@ import com.gongpx.androidacpclient.BuildConfig
 import com.gongpx.androidacpclient.data.bridge.BridgeClient
 import com.gongpx.androidacpclient.data.bridge.ChatConnection
 import com.gongpx.androidacpclient.data.model.BridgeConnectionException
+import com.gongpx.androidacpclient.data.model.BridgeRequestException
+import com.gongpx.androidacpclient.data.model.canRecoverHistory
 import com.gongpx.androidacpclient.data.model.HistoryPage
 import com.gongpx.androidacpclient.data.model.Agent
 import com.gongpx.androidacpclient.data.model.ImageAttachment
@@ -672,6 +674,7 @@ fun AgentLinkApp(
     val chatConnections = remember { mutableStateMapOf<String, ChatConnection>() }
     val statusSynchronizedChatIds = remember { mutableStateListOf<String>() }
     val resyncingChatIds = remember { mutableStateListOf<String>() }
+    val failedHistoryRecoveryChatIds = remember { mutableStateListOf<String>() }
     val pendingResyncEventIds = remember { mutableStateMapOf<String, Int>() }
     val recoveredResyncMessages = remember { mutableStateMapOf<String, HistoryPage>() }
     val resyncSnapshotChatIds = remember { mutableStateListOf<String>() }
@@ -737,6 +740,7 @@ fun AgentLinkApp(
         }
         val index = chats.indexOfFirst { it.id == chat.id }
         if (index >= 0) chats[index] = saved else chats.add(saved)
+        if (!saved.bridgeResyncRequired) failedHistoryRecoveryChatIds.remove(chat.id)
     }
 
     fun refreshApprovals() {
@@ -878,6 +882,7 @@ fun AgentLinkApp(
         recoveredResyncMessages.remove(chat.id)
         resyncSnapshotChatIds.remove(chat.id)
         resyncingChatIds.remove(chat.id)
+        failedHistoryRecoveryChatIds.remove(chat.id)
         statusSynchronizedChatIds.remove(chat.id)
         busyChatIds.remove(chat.id)
         latestAgentPreviews.remove(chat.id)
@@ -1580,14 +1585,15 @@ fun AgentLinkApp(
     }
 
     fun recoverTruncatedHistory(chatId: String) {
-        if (chatId in resyncingChatIds) return
+        if (!appInForeground.value || !uiOwnsConnections || !storesLoaded ||
+            chatId in resyncingChatIds || chatId in recoveredResyncMessages
+        ) return
         val current = chats.firstOrNull { it.id == chatId } ?: return
-        recoveredResyncMessages.remove(chatId)
-        upsertChat(current.copy(bridgeResyncRequired = true))
-        // Loading ACP history can replace the process; wait for an authoritative idle snapshot.
-        if (chatId !in statusSynchronizedChatIds || current.agentStatus in setOf("busy", "waitingApproval")) return
+        // Foreground idle does not mean background work or schedules have stopped.
+        if (!current.canRecoverHistory(
+                chatId in statusSynchronizedChatIds, chatId in failedHistoryRecoveryChatIds,
+            )) return
         if (!current.historyReplaySupported) {
-            if (current.agentStatus != "idle") return
             val warning = strings.reliability(
                 "Some bridge events have expired and this agent cannot replay them. Saved messages are retained, but history has a gap. You can continue from the restored context.",
                 "部分 Bridge 事件已过期，当前 Agent 无法回放。已保存消息保留，但历史存在缺失；可以从已恢复的上下文继续对话。",
@@ -1610,9 +1616,8 @@ fun AgentLinkApp(
         upsertChat(current.copy(bridgeResyncRequired = true))
         resyncingChatIds.add(chatId)
         sessionLoadingChatIds.add(chatId)
-        chatConnections.remove(chatId)?.close()
-        statusSynchronizedChatIds.remove(chatId)
         launchBridge {
+            var retryWhenIdle = false
             try {
                 bridgeClient.loadRecentSessionPage(
                     currentMachine,
@@ -1626,25 +1631,42 @@ fun AgentLinkApp(
                     },
                 ).result
                     .onSuccess { page ->
+                        // A successful history load replaced the journal. Require a fresh attach snapshot.
+                        chatConnections.remove(chatId)?.close()
+                        statusSynchronizedChatIds.remove(chatId)
+                        resyncSnapshotChatIds.remove(chatId)
                         recoveredResyncMessages[current.id] = page
-                        finalizeRecoveredHistory(current.id)
                     }
                     .onFailure {
+                        if ((it as? BridgeRequestException)?.errorCode == "session_busy") {
+                            // A server-side operation may have started after the idle snapshot.
+                            delay(5_000)
+                            retryWhenIdle = true
+                            return@onFailure
+                        }
                         val latest = chats.firstOrNull { it.id == current.id } ?: return@onFailure
+                        if (current.id !in failedHistoryRecoveryChatIds) failedHistoryRecoveryChatIds.add(current.id)
                         val failureMessage = strings.resumeFailed(it.message)
                         if (latest.messages.lastOrNull()?.text != failureMessage) {
                             upsertChat(latest.withMessage(MessageRole.System, failureMessage))
                         }
-                        resyncingChatIds.remove(current.id)
                         recoveredResyncMessages.remove(current.id)
                         resyncSnapshotChatIds.remove(current.id)
-                        chatConnections.remove(current.id)?.close()
-                        statusSynchronizedChatIds.remove(current.id)
                     }
             } finally {
                 resyncingChatIds.remove(current.id)
                 sessionLoadingChatIds.remove(current.id)
             }
+            if (retryWhenIdle) recoverTruncatedHistory(chatId)
+        }
+    }
+
+    val recoverableChatIds = chats.filter {
+        it.canRecoverHistory(it.id in statusSynchronizedChatIds, it.id in failedHistoryRecoveryChatIds)
+    }.map { it.id }
+    LaunchedEffect(recoverableChatIds, appInForeground.value, uiOwnsConnections, storesLoaded) {
+        if (appInForeground.value && uiOwnsConnections && storesLoaded) {
+            recoverableChatIds.forEach(::recoverTruncatedHistory)
         }
     }
 
@@ -1833,7 +1855,12 @@ fun AgentLinkApp(
                 if (rebound != current || needsRecovery) upsertChat(rebound.copy(bridgeResyncRequired = needsRecovery))
             },
             onResyncRequired = {
-                if (chatConnections[chat.id] === connection) recoverTruncatedHistory(chat.id)
+                if (chatConnections[chat.id] === connection) {
+                    chats.firstOrNull { it.id == chat.id }?.let {
+                        upsertChat(it.copy(bridgeResyncRequired = true))
+                    }
+                    recoverTruncatedHistory(chat.id)
+                }
             },
             onFailure = {
                 if (chatStore.failure.value != null) return@openChatConnection
@@ -2528,6 +2555,7 @@ fun AgentLinkApp(
                             onLoadOlder = ::loadOlderHistory,
                             onRetryConnection = { chat ->
                                 authenticationRequiredChatIds.remove(chat.id)
+                                failedHistoryRecoveryChatIds.remove(chat.id)
                                 statusSynchronizedChatIds.remove(chat.id)
                                 chatConnections.remove(chat.id)?.close()
                                 ensureChatConnection(chat)
@@ -3330,12 +3358,25 @@ internal fun ChatDetailScreen(
             }
         }
 
-        if (connectionState != ConnectionState.Online || chat.connectionError != null) {
+        if (connectionState != ConnectionState.Online || chat.connectionError != null || chat.bridgeResyncRequired) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(chat.connectionError ?: strings.reliability(
-                    "Remote task status is not yet confirmed. Reconnecting does not stop the agent.",
-                    "远端任务状态尚未确认。连接中断不代表 Agent 已停止。",
-                ), modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                val notice = when {
+                    chat.connectionError != null -> chat.connectionError
+                    connectionState != ConnectionState.Online -> strings.reliability(
+                        "Remote task status is not yet confirmed. Reconnecting does not stop the agent.",
+                        "远端任务状态尚未确认。连接中断不代表 Agent 已停止。",
+                    )
+                    chat.backgroundWork || chat.scheduledTasks > 0 -> strings.reliability(
+                        "Connected. History recovery is waiting for background work and scheduled tasks to finish.",
+                        "连接正常，等待后台工作和定时任务结束后自动补齐历史。",
+                    )
+                    else -> strings.reliability(
+                        "Connected, but history is incomplete. If recovery failed, tap Retry.",
+                        "连接正常，但历史尚未补齐；若恢复失败，请点击重试。",
+                    )
+                }
+                Text(notice, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error)
                 OutlinedButton(onClick = onRetryConnection) { Text(strings.reliability("Retry", "重试")) }
             }
         }

@@ -14,6 +14,12 @@ data class HistoryPage(
     val latestEventId: Int? = null,
 )
 
+fun Chat.canRecoverHistory(statusSynchronized: Boolean, retryBlocked: Boolean = false): Boolean =
+    bridgeResyncRequired && statusSynchronized && !retryBlocked &&
+        agentStatus == "idle" && !backgroundWork && scheduledTasks == 0
+
+class BridgeRequestException(val errorCode: String?, message: String) : IOException(message)
+
 data class ApprovalDecisionResult(
     val approvalId: String,
     val status: String,
@@ -93,7 +99,19 @@ fun requireBridgeResult(events: List<JSONObject>, resultType: String): JSONObjec
     ) throw IOException("Bridge request failed ($resultType). Reconnect and retry.")
     val result = events.firstOrNull { it.optString("type") == resultType }
         ?: throw IOException("Bridge did not return $resultType.")
-    if (result.hasBridgeError()) throw IOException("Bridge request failed ($resultType). Refresh and retry.")
+    if (result.hasBridgeError()) {
+        val code = result.optString("errorCode").takeIf {
+            it in setOf("session_busy", "session_load_failed", "CONFLICT", "history_expired")
+        }
+        val reason = when (code) {
+            "session_busy" -> "The session still has active work, scheduled tasks, approvals, or a session change. Wait until it is fully idle."
+            "session_load_failed" -> "The agent could not load its saved session history. Check the Server logs before retrying."
+            "CONFLICT" -> "The chat changed during recovery. Refresh its session selection before retrying."
+            "history_expired" -> "The history snapshot expired. Reload recent history."
+            else -> "Refresh and retry."
+        }
+        throw BridgeRequestException(code, "Bridge request failed ($resultType). $reason")
+    }
     return result
 }
 

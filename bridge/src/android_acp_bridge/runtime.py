@@ -1244,11 +1244,12 @@ class BridgeRuntime:
                 with self._event_lock:
                     if (
                         chat_id in self._active_prompts
+                        or self._has_background_work(chat_id)
                         or chat_id in self._history_loading_chats
                         or chat_id in self._configuring_chats
                         or any(pending.requested["chatId"] == chat_id for pending in self._pending_approvals.values())
                     ):
-                        raise HistoryError("session_busy", "Finish the active prompt or approval before loading session history.")
+                        raise HistoryError("session_busy", "Finish foreground/background work, scheduled tasks, approvals or session changes before loading session history.")
                     self._check_resume_revision(chat_id, payload)
                     self._history_loading_chats.add(chat_id)
                     claimed = True

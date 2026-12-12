@@ -10,6 +10,39 @@ import org.junit.Test
 
 class BridgeRecoveryTest {
     @Test
+    fun historyRecoveryWaitsForAuthoritativeIdleWithoutBackgroundOrScheduledWork() {
+        val chat = Chat("chat", "Chat", "machine", "Machine", "workspace", "Workspace", "C:\\repo",
+            "copilot-cli", "Copilot", 0, bridgeResyncRequired = true, agentStatus = "idle")
+        assertTrue(chat.canRecoverHistory(statusSynchronized = true))
+        assertFalse(chat.canRecoverHistory(statusSynchronized = false))
+        assertFalse(chat.copy(backgroundWork = true).canRecoverHistory(true))
+        assertFalse(chat.copy(scheduledTasks = 1).canRecoverHistory(true))
+        for (status in listOf("busy", "waitingApproval", "unknown", "disconnected", "failed")) {
+            assertFalse(status, chat.copy(agentStatus = status).canRecoverHistory(true))
+        }
+        assertFalse(chat.copy(bridgeResyncRequired = false).canRecoverHistory(true))
+        assertFalse(chat.canRecoverHistory(true, retryBlocked = true))
+        assertTrue(chat.canRecoverHistory(true, retryBlocked = false))
+    }
+
+    @Test
+    fun historyErrorsDistinguishBusyFromFailedWithoutExposingProviderDetails() {
+        for (code in listOf("session_busy", "session_load_failed")) {
+            val result = JSONObject().put("type", "session.loadRecent.result")
+                .put("errorCode", code).put("error", "https://private.example/?token=secret")
+            val error = runCatching { requireBridgeResult(listOf(result), "session.loadRecent.result") }.exceptionOrNull()
+            assertTrue(error is BridgeRequestException)
+            assertEquals(code, (error as BridgeRequestException).errorCode)
+            assertFalse(error.message.orEmpty().contains("secret"))
+            assertTrue(error.message.orEmpty().contains(if (code == "session_busy") "fully idle" else "Server logs"))
+        }
+        val unknown = JSONObject("""{"type":"session.loadRecent.result","error":true,"errorCode":"secret"}""")
+        val error = runCatching { requireBridgeResult(listOf(unknown), "session.loadRecent.result") }.exceptionOrNull()
+        assertNull((error as BridgeRequestException).errorCode)
+        assertFalse(error.message.orEmpty().contains("secret"))
+    }
+
+    @Test
     fun recoveredControlsRetainCommandsAndConfigSemantics() {
         val page = JSONObject("""{"messages":[
             {"kind":"control","details":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"help"}]}},
