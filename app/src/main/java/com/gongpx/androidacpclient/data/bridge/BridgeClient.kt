@@ -43,6 +43,7 @@ import kotlin.coroutines.resume
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -474,11 +475,13 @@ class BridgeClient(
         sessionId: String,
         limit: Int,
         onSession: (String, Boolean) -> Unit = { _, _ -> },
-    ): BridgeSendResult<HistoryPage> {
-        return sendRawBridgeMessage(
+        recoveryOnly: Boolean = false,
+    ): BridgeSendResult<HistoryPage> = withTimeoutOrNull(240_000L) {
+        sendRawBridgeMessage(
             machine,
             JSONObject()
                 .put("type", "session.loadRecent")
+                .apply { if (recoveryOnly) put("recoveryOnly", true) }
                 .put("chatId", chatId)
                 .put("agentId", agentId)
                 .put("workspacePath", workspacePath)
@@ -486,14 +489,14 @@ class BridgeClient(
                 .put("limit", limit),
             allowPartialOnFailure = true,
             onEvent = { event ->
-                if (event.optString("type") == "chat.session") {
+                if (!recoveryOnly && event.optString("type") == "chat.session") {
                     mainHandler.post { onSession(event.optString("sessionId"), event.optBoolean("resumable")) }
                 }
             },
         ).map { events ->
             requireBridgeResult(events, "session.loadRecent.result").toHistoryPage()
         }
-    }
+    } ?: BridgeSendResult(Result.failure(IOException("Session history request timed out.")))
 
     suspend fun loadHistoryPage(
         machine: Machine,
@@ -1029,6 +1032,11 @@ class BridgeClient(
 
                     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                         completeWithPartialOrFailure(t.asConnectionFailure(response?.code))
+                    }
+
+                    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                        webSocket.close(1000, null)
+                        completeOnClose()
                     }
 
                     override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {

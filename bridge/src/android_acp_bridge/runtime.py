@@ -391,7 +391,7 @@ class BridgeRuntime:
             except ControlError as error:
                 return [{"type": "bridge.error", "chatId": payload.get("chatId"), "error": str(error)},
                         {"type": "bridge.done", "chatId": payload.get("chatId")}]
-        if message_type in {"session.load", "session.loadRecent"}:
+        if message_type == "session.load" or (message_type == "session.loadRecent" and payload.get("recoveryOnly", False) is False):
             self.shared.register(payload)
         if self.local_client is not None:
             self.local_client.observe_request(payload)
@@ -1236,6 +1236,9 @@ class BridgeRuntime:
         limit = max(1, min(_int_or_default(payload.get("limit"), 50), 200))
         claimed = False
         try:
+            recovery_only = payload.get("recoveryOnly", False)
+            if type(recovery_only) is not bool or (recovery_only and payload.get("publishHistory")):
+                raise HistoryError("invalid_args", "recoveryOnly must be boolean and cannot publish history.")
             if type(payload.get("publishHistory", False)) is not bool:
                 raise HistoryError("invalid_args", "publishHistory must be boolean.")
             if payload.get("publishHistory") is True and "expectedHumanRevision" not in payload:
@@ -1251,6 +1254,13 @@ class BridgeRuntime:
                     ):
                         raise HistoryError("session_busy", "Finish foreground/background work, scheduled tasks, approvals or session changes before loading session history.")
                     self._check_resume_revision(chat_id, payload)
+                    if recovery_only:
+                        chat = self.shared.chat(chat_id)
+                        if (not session_id or session_id != chat.get("sessionId")
+                                or agent_id != chat["agentId"] or workspace_path != chat["workspacePath"]):
+                            raise HistoryError("CONFLICT", "The chat binding changed during history recovery.")
+                        generation = self._chat_event_generations.get(chat_id, self._event_generation)
+                        checkpoint = self._next_event_ids.get(chat_id, 1) - 1
                     self._history_loading_chats.add(chat_id)
                     claimed = True
             result = self.agent_manager.load_recent_session(chat_id, agent_id, workspace_path, session_id, limit)
@@ -1263,6 +1273,11 @@ class BridgeRuntime:
                 chat_id, session_id, updates if isinstance(updates, list) else [],
                 _int_or_default(result.get("scannedEvents"), 0), limit,
             )
+            if recovery_only:
+                return [
+                    {"type": "session.loadRecent.result", **page, "eventGeneration": generation, "latestEventId": checkpoint},
+                    {"type": "bridge.done", "chatId": chat_id},
+                ]
             if payload.get("publishHistory") is True:
                 with self._event_lock:
                     self.shared.bind_session(chat_id, session_id)

@@ -673,11 +673,10 @@ fun AgentLinkApp(
     val activePromptOperationIds = remember { mutableStateMapOf<String, String>() }
     val chatConnections = remember { mutableStateMapOf<String, ChatConnection>() }
     val statusSynchronizedChatIds = remember { mutableStateListOf<String>() }
-    val resyncingChatIds = remember { mutableStateListOf<String>() }
+    val historyRecoveryJobs = remember { mutableStateMapOf<String, Job>() }
     val failedHistoryRecoveryChatIds = remember { mutableStateListOf<String>() }
     val pendingResyncEventIds = remember { mutableStateMapOf<String, Int>() }
-    val recoveredResyncMessages = remember { mutableStateMapOf<String, HistoryPage>() }
-    val resyncSnapshotChatIds = remember { mutableStateListOf<String>() }
+    val awaitingRecoverySnapshot = remember { mutableStateListOf<String>() }
     val authenticationRequiredChatIds = remember { mutableStateListOf<String>() }
     val loadingHistoryChatIds = remember { mutableStateListOf<String>() }
     val sessionLoadingChatIds = remember { mutableStateListOf<String>() }
@@ -715,11 +714,12 @@ fun AgentLinkApp(
     val scope = rememberCoroutineScope()
     val foregroundJobs = remember { mutableSetOf<Job>() }
 
-    fun launchBridge(block: suspend CoroutineScope.() -> Unit) {
+    fun launchBridge(block: suspend CoroutineScope.() -> Unit): Job {
         val job = scope.launch(start = CoroutineStart.LAZY, block = block)
         foregroundJobs.add(job)
         job.invokeOnCompletion { foregroundJobs.remove(job) }
         job.start()
+        return job
     }
 
     fun upsertMachine(machine: Machine) {
@@ -879,9 +879,8 @@ fun AgentLinkApp(
         pendingLocalPromptStartEventIds.remove(chat.id)
         authoritativeBusyEventIds.remove(chat.id)
         pendingResyncEventIds.remove(chat.id)
-        recoveredResyncMessages.remove(chat.id)
-        resyncSnapshotChatIds.remove(chat.id)
-        resyncingChatIds.remove(chat.id)
+        awaitingRecoverySnapshot.remove(chat.id)
+        historyRecoveryJobs.remove(chat.id)?.cancel()
         failedHistoryRecoveryChatIds.remove(chat.id)
         statusSynchronizedChatIds.remove(chat.id)
         busyChatIds.remove(chat.id)
@@ -1316,6 +1315,7 @@ fun AgentLinkApp(
     fun loadResumeSession(chat: Chat, session: AgentSessionInfo) {
         val current = chats.firstOrNull { it.id == chat.id } ?: return
         if (current.id in busyChatIds || current.id in sessionLoadingChatIds || current.id in configuringChatIds ||
+            current.id in historyRecoveryJobs || current.id in awaitingRecoverySnapshot ||
             current.queuedPrompts.isNotEmpty() || current.acpSessionId != chat.acpSessionId) {
             upsertChat(current.withMessage(MessageRole.System, strings.reliability(
                 "The session changed or is busy. Wait for it to finish, then reopen session recovery.",
@@ -1411,6 +1411,7 @@ fun AgentLinkApp(
         val current = chats.firstOrNull { it.id == chat.id } ?: return
         modelDialogState = null
         if (current.id in busyChatIds || current.id in sessionLoadingChatIds || current.id in configuringChatIds ||
+            current.id in historyRecoveryJobs || current.id in awaitingRecoverySnapshot ||
             current.acpSessionId != chat.acpSessionId) {
             upsertChat(current.withMessage(MessageRole.System, strings.reliability(
                 "The session changed or is busy. Reopen agent settings after it becomes idle.",
@@ -1564,14 +1565,11 @@ fun AgentLinkApp(
         context.startActivity(Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:$DEVELOPER_EMAIL")))
     }
 
-    fun finalizeRecoveredHistory(chatId: String) {
-        val page = recoveredResyncMessages[chatId] ?: return
-        if (chatId !in resyncSnapshotChatIds) return
+    fun applyRecoveredHistory(chatId: String, page: HistoryPage) {
         val latest = chats.firstOrNull { it.id == chatId } ?: return
         val checkpoint = pendingResyncEventIds.remove(chatId)
         val recovered = latest.copy(
             messages = reconcileRecentSessionMessages(latest.messages, page.messages),
-            bridgeResyncRequired = false,
             historyId = page.historyId,
             historyNextBefore = page.nextBefore,
             historyHasMore = page.hasMore,
@@ -1580,13 +1578,13 @@ fun AgentLinkApp(
             lastBridgeEventId = page.latestEventId ?: checkpoint ?: latest.lastBridgeEventId,
         )
         upsertChat(recovered)
-        recoveredResyncMessages.remove(chatId)
-        resyncSnapshotChatIds.remove(chatId)
+        awaitingRecoverySnapshot.add(chatId)
     }
 
-    fun recoverTruncatedHistory(chatId: String) {
+    fun recoverTruncatedHistory(chatId: String, busyRetries: Int = 3) {
         if (!appInForeground.value || !uiOwnsConnections || !storesLoaded ||
-            chatId in resyncingChatIds || chatId in recoveredResyncMessages
+            chatId in historyRecoveryJobs || chatId in awaitingRecoverySnapshot ||
+            chatId in sessionLoadingChatIds
         ) return
         val current = chats.firstOrNull { it.id == chatId } ?: return
         // Foreground idle does not mean background work or schedules have stopped.
@@ -1599,7 +1597,6 @@ fun AgentLinkApp(
                 "部分 Bridge 事件已过期，当前 Agent 无法回放。已保存消息保留，但历史存在缺失；可以从已恢复的上下文继续对话。",
             )
             upsertChat(current.withUnrecoverableHistoryGap(pendingResyncEventIds.remove(chatId), warning))
-            resyncSnapshotChatIds.remove(chatId)
             return
         }
         val currentMachine = machines.firstOrNull { it.id == current.machineId }
@@ -1613,51 +1610,40 @@ fun AgentLinkApp(
             }
             return
         }
-        upsertChat(current.copy(bridgeResyncRequired = true))
-        resyncingChatIds.add(chatId)
-        sessionLoadingChatIds.add(chatId)
-        launchBridge {
-            var retryWhenIdle = false
-            try {
-                bridgeClient.loadRecentSessionPage(
-                    currentMachine,
-                    current.id,
-                    current.agentId,
-                    current.workspacePath,
-                    sessionId,
-                    sessionLoadMessageLimit,
-                    onSession = { restoredSessionId, resumable ->
-                        handleSessionBinding(current.id, restoredSessionId, resumable)
-                    },
-                ).result
-                    .onSuccess { page ->
-                        // A successful history load replaced the journal. Require a fresh attach snapshot.
-                        chatConnections.remove(chatId)?.close()
-                        statusSynchronizedChatIds.remove(chatId)
-                        resyncSnapshotChatIds.remove(chatId)
-                        recoveredResyncMessages[current.id] = page
-                    }
-                    .onFailure {
-                        if ((it as? BridgeRequestException)?.errorCode == "session_busy") {
-                            // A server-side operation may have started after the idle snapshot.
-                            delay(5_000)
-                            retryWhenIdle = true
-                            return@onFailure
-                        }
-                        val latest = chats.firstOrNull { it.id == current.id } ?: return@onFailure
-                        if (current.id !in failedHistoryRecoveryChatIds) failedHistoryRecoveryChatIds.add(current.id)
-                        val failureMessage = strings.resumeFailed(it.message)
-                        if (latest.messages.lastOrNull()?.text != failureMessage) {
-                            upsertChat(latest.withMessage(MessageRole.System, failureMessage))
-                        }
-                        recoveredResyncMessages.remove(current.id)
-                        resyncSnapshotChatIds.remove(current.id)
-                    }
-            } finally {
-                resyncingChatIds.remove(current.id)
-                sessionLoadingChatIds.remove(current.id)
+        val job = launchBridge {
+            val result = bridgeClient.loadRecentSessionPage(
+                currentMachine, chatId, current.agentId, current.workspacePath, sessionId,
+                sessionLoadMessageLimit, recoveryOnly = true,
+            ).result
+            val latest = chats.firstOrNull { it.id == chatId } ?: return@launchBridge
+            if (!latest.bridgeResyncRequired) return@launchBridge
+            if (latest.acpSessionId != sessionId || latest.agentId != current.agentId ||
+                latest.workspacePath != current.workspacePath) {
+                chatConnections.remove(chatId)?.close()
+                statusSynchronizedChatIds.remove(chatId)
+                return@launchBridge
             }
-            if (retryWhenIdle) recoverTruncatedHistory(chatId)
+            val error = result.exceptionOrNull()
+            if (error == null) {
+                // Merge before replaying events newer than the page, but keep sends gated until the snapshot.
+                chatConnections.remove(chatId)?.close()
+                statusSynchronizedChatIds.remove(chatId)
+                applyRecoveredHistory(chatId, result.getOrThrow())
+            } else if ((error as? BridgeRequestException)?.errorCode == "session_busy" && busyRetries > 0) {
+                delay(5_000)
+                historyRecoveryJobs.remove(chatId)
+                recoverTruncatedHistory(chatId, busyRetries - 1)
+            } else {
+                failedHistoryRecoveryChatIds.add(chatId)
+                val failureMessage = strings.resumeFailed(error.message)
+                if (latest.messages.lastOrNull()?.text != failureMessage) {
+                    upsertChat(latest.withMessage(MessageRole.System, failureMessage))
+                }
+            }
+        }
+        historyRecoveryJobs[chatId] = job
+        job.invokeOnCompletion {
+            if (historyRecoveryJobs[chatId] === job) historyRecoveryJobs.remove(chatId)
         }
     }
 
@@ -1666,7 +1652,7 @@ fun AgentLinkApp(
     }.map { it.id }
     LaunchedEffect(recoverableChatIds, appInForeground.value, uiOwnsConnections, storesLoaded) {
         if (appInForeground.value && uiOwnsConnections && storesLoaded) {
-            recoverableChatIds.forEach(::recoverTruncatedHistory)
+            recoverableChatIds.forEach { recoverTruncatedHistory(it) }
         }
     }
 
@@ -1701,7 +1687,7 @@ fun AgentLinkApp(
             onMessage = { event, isReplay ->
                 if (chatConnections[chat.id] !== connection) return@openChatConnection
                 val current = chats.firstOrNull { it.id == chat.id }
-                if (current?.bridgeResyncRequired != true || !isReplay) {
+                if (current?.bridgeResyncRequired != true || !isReplay || chat.id in awaitingRecoverySnapshot) {
                     appendChatEvent(chat.id, event)
                 }
             },
@@ -1771,8 +1757,10 @@ fun AgentLinkApp(
                 if (isSnapshot) {
                     if (chat.id !in statusSynchronizedChatIds) statusSynchronizedChatIds.add(chat.id)
                     if (chats.firstOrNull { it.id == chat.id }?.bridgeResyncRequired == true) {
-                        if (chat.id !in resyncSnapshotChatIds) resyncSnapshotChatIds.add(chat.id)
-                        finalizeRecoveredHistory(chat.id)
+                        if (awaitingRecoverySnapshot.remove(chat.id)) {
+                            val latest = chats.first { it.id == chat.id }
+                            upsertChat(latest.copy(bridgeResyncRequired = false))
+                        }
                         if (status == "idle" && chats.firstOrNull { it.id == chat.id }?.bridgeResyncRequired == true) {
                             recoverTruncatedHistory(chat.id)
                         }
@@ -1833,7 +1821,7 @@ fun AgentLinkApp(
             onEventId = {
                 if (chatConnections[chat.id] !== connection) return@openChatConnection
                 val current = chats.firstOrNull { current -> current.id == chat.id } ?: return@openChatConnection
-                if (current.bridgeResyncRequired) {
+                if (current.bridgeResyncRequired && chat.id !in awaitingRecoverySnapshot) {
                     pendingResyncEventIds[chat.id] = maxOf(pendingResyncEventIds[chat.id] ?: 0, it)
                     return@openChatConnection
                 }
@@ -1844,6 +1832,7 @@ fun AgentLinkApp(
                 if (chatConnections[chat.id] !== connection) return@openChatConnection
                 val current = chats.firstOrNull { current -> current.id == chat.id } ?: return@openChatConnection
                 if (checkpointReset || current.bridgeEventGeneration != generation) {
+                    awaitingRecoverySnapshot.remove(chat.id)
                     pendingResyncEventIds.remove(chat.id)
                     activePromptOperationIds.remove(chat.id)
                     pendingLocalPromptStartEventIds.remove(chat.id)
@@ -1856,6 +1845,7 @@ fun AgentLinkApp(
             },
             onResyncRequired = {
                 if (chatConnections[chat.id] === connection) {
+                    awaitingRecoverySnapshot.remove(chat.id)
                     chats.firstOrNull { it.id == chat.id }?.let {
                         upsertChat(it.copy(bridgeResyncRequired = true))
                     }
@@ -2166,6 +2156,7 @@ fun AgentLinkApp(
             return false
         }
         if (current.id in busyChatIds || current.id in configuringChatIds || current.id in sessionLoadingChatIds ||
+            current.id in historyRecoveryJobs || current.id in awaitingRecoverySnapshot ||
             current.id in deletingChatIds || current.queuedPrompts.isNotEmpty()) {
             renameError = strings.reliability("Finish tasks and session changes before renaming.", "请先完成任务和会话切换，再重命名。")
             statusMessage = renameError
@@ -2550,10 +2541,12 @@ fun AgentLinkApp(
                             approvals = approvals,
                             connectedChatIds = statusSynchronizedChatIds.toSet(),
                             loadingHistoryChatIds = loadingHistoryChatIds.toSet(),
-                            sessionOperationChatIds = (sessionLoadingChatIds + configuringChatIds + deletingChatIds).toSet(),
+                            sessionOperationChatIds = (sessionLoadingChatIds + configuringChatIds + deletingChatIds + historyRecoveryJobs.keys).toSet(),
                             onApprovalDecision = ::updateApproval,
                             onLoadOlder = ::loadOlderHistory,
                             onRetryConnection = { chat ->
+                                historyRecoveryJobs.remove(chat.id)?.cancel()
+                                if (chat.id in sessionLoadingChatIds) return@ChatsScreen
                                 authenticationRequiredChatIds.remove(chat.id)
                                 failedHistoryRecoveryChatIds.remove(chat.id)
                                 statusSynchronizedChatIds.remove(chat.id)

@@ -659,7 +659,9 @@ The app maps these bridge/ACP events:
 - `operation.accepted` -> the bridge accepted a prompt/load/config operation.
 - `operation.accepted(state=starting)`, a legacy prompt acceptance without queue state, or `operation.started` -> the prompt is part of the active ACP turn; Android moves it from the pending area into the conversation timeline. One batched ACP turn may produce `operation.started` for multiple queued messages.
 - `operation.done` -> the bridge completed a prompt/load/config operation.
-- `chat.resyncRequired` -> Android's last event is outside the bridge replay cache; reload or reopen the session.
+- `chat.resyncRequired` -> after an idle snapshot, request `session.loadRecent`
+  with `recoveryOnly: true`. Retry cancels the local recovery wait before
+  reconnecting, not the remote task. A timeout leaves the gap visible and retryable.
 - `session/update` + `tool_call` -> collapsed Agent Activity card.
 - `session/update` + `tool_call_update` -> collapsed Agent Activity card with status/details.
 - Updates with the same `toolCallId` replace the existing activity card, so one tool call stays as one expandable row.

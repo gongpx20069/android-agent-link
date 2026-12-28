@@ -642,6 +642,27 @@ class SharedControlTests(unittest.TestCase):
         self.assertFalse(runtime._active_prompts)
         self.assertFalse(runtime._prompt_operations)
 
+    def test_automatic_history_recovery_preserves_other_subscribers_and_cursor(self):
+        runtime = self.runtime()
+        chat = self.register(runtime)
+        runtime.shared.bind_session("chat", "saved")
+        events = []
+        runtime.websocket_responses({"type": "chat.attach", **chat}, emit=events.append)
+        attached = events.copy()
+        events.clear()
+        before = runtime.shared.events("chat")
+        request = {"type": "session.loadRecent", **chat, "sessionId": "saved", "recoveryOnly": True}
+        for _ in range(2):
+            result = runtime.websocket_responses(request)[0]
+            self.assertTrue(result["messages"])
+            self.assertEqual(result["eventGeneration"], attached[0]["eventGeneration"])
+            self.assertEqual(result["latestEventId"], attached[-1]["eventId"])
+        stale = runtime.websocket_responses({**request, "sessionId": "old"})[0]
+        self.assertEqual(stale["errorCode"], "CONFLICT")
+        self.assertEqual(runtime.shared.chat("chat")["sessionId"], "saved")
+        self.assertEqual(runtime.shared.events("chat"), before)
+        self.assertEqual(events, [])
+
     def test_history_replacement_resets_shared_cursor_for_all_subscribers(self):
         runtime = self.runtime()
         chat = self.register(runtime)

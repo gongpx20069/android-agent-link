@@ -1078,6 +1078,12 @@ Snapshots expire after 30 minutes and are bounded to one per chat, 16 total.
 History `kind` values are `text`, `activity`, `plan`, and `control`; `details`
 retains the full ACP update as a JSON string, including control `sessionUpdate`.
 
+Automatic gap recovery sends `session.loadRecent` with `recoveryOnly: true`.
+It must match the registered agent, workspace and session, and cannot use
+`publishHistory`. It returns the existing `eventGeneration` and `latestEventId`
+without clearing events, rebinding the chat or notifying other subscribers to
+resync. A stale binding returns `CONFLICT`.
+
 A successful explicit `session.loadRecent` also returns `eventGeneration` and
 `latestEventId: 0`: it rotates only that chat's replay generation and clears its
 old event log. Clients close the old connection and atomically persist the new

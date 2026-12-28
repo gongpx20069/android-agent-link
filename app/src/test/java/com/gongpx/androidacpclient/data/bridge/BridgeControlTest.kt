@@ -17,6 +17,40 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28], manifest = Config.NONE)
 class BridgeControlTest {
+    @Test fun historyRecoverySurvivesEarlyCloseAndRetriesWithoutReplacingSession() = runBlocking {
+        val server = MockWebServer()
+        val requests = mutableListOf<JSONObject>()
+        repeat(2) { attempt ->
+            server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    requests.add(JSONObject(text))
+                    if (attempt == 0) {
+                        webSocket.close(1000, "interrupted")
+                    } else {
+                        webSocket.send("""{"type":"session.loadRecent.result","messages":[],"eventGeneration":"g","latestEventId":42}""")
+                        webSocket.send("""{"type":"bridge.done"}""")
+                    }
+                }
+            }))
+        }
+        server.start()
+        try {
+            val machine = Machine("m", "M", server.url("/").toString(), "token", "f")
+            val client = BridgeClient()
+            withTimeout(5_000) {
+                suspend fun recover() = client.loadRecentSessionPage(
+                    machine, "chat", "agent", "workspace", "saved", 5, recoveryOnly = true,
+                ).result
+                assertTrue(recover().isFailure)
+                val page = recover().getOrThrow()
+                assertEquals("g", page.eventGeneration)
+                assertEquals(42, page.latestEventId)
+            }
+            assertTrue(requests.all { it.getBoolean("recoveryOnly") && it.getString("sessionId") == "saved" })
+        } finally { server.shutdown() }
+    }
+
     @Test fun renameRequiresExactConfirmationAndUsesMetadataRpc() = runBlocking {
         val server = MockWebServer()
         val frames = mutableListOf<JSONObject>()
