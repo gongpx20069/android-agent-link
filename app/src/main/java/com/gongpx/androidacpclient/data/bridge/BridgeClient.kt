@@ -476,7 +476,7 @@ class BridgeClient(
         limit: Int,
         onSession: (String, Boolean) -> Unit = { _, _ -> },
         recoveryOnly: Boolean = false,
-    ): BridgeSendResult<HistoryPage> = withTimeoutOrNull(240_000L) {
+    ): BridgeSendResult<HistoryPage> =
         sendRawBridgeMessage(
             machine,
             JSONObject()
@@ -496,7 +496,6 @@ class BridgeClient(
         ).map { events ->
             requireBridgeResult(events, "session.loadRecent.result").toHistoryPage()
         }
-    } ?: BridgeSendResult(Result.failure(IOException("Session history request timed out.")))
 
     suspend fun loadHistoryPage(
         machine: Machine,
@@ -618,7 +617,9 @@ class BridgeClient(
         val intentionallyClosed = AtomicBoolean(false)
         val terminationNotified = AtomicBoolean(false)
         val toolReducer = ToolStreamReducer(initialMessages)
+        lateinit var attachTimeout: Runnable
         fun notifyConnectionFailure(error: Throwable) {
+            mainHandler.removeCallbacks(attachTimeout)
             synchronized(sendLock) {
                 socketReady = false
             }
@@ -627,6 +628,10 @@ class BridgeClient(
                     if (!intentionallyClosed.get()) onFailure(error.withReadableMessage())
                 }
             }
+        }
+        attachTimeout = Runnable {
+            notifyConnectionFailure(IOException("Bridge did not confirm chat status in time. Reconnecting."))
+            socket?.cancel()
         }
         val pump = ChatEventPump(
             schedule = { mainHandler.postDelayed(it, 32) },
@@ -662,6 +667,7 @@ class BridgeClient(
                 false
             }
         }
+        mainHandler.postDelayed(attachTimeout, SESSION_TIMEOUT_MS)
         socket = webSocketClient.newWebSocket(
             requestBuilder.build(),
             object : WebSocketListener() {
@@ -818,7 +824,10 @@ class BridgeClient(
                                 "snapshot",
                                 replayBoundary != null && eventId > replayBoundary,
                             )
-                            if (isSnapshot) attachReplayBoundary = null
+                            if (isSnapshot) {
+                                mainHandler.removeCallbacks(attachTimeout)
+                                attachReplayBoundary = null
+                            }
                             postApplied {
                                 if (event.has("chatTitle")) onTitle(event)
                                 if (event.has("backgroundWork")) {
@@ -888,6 +897,7 @@ class BridgeClient(
         )
         connection.setCloseHandler {
             intentionallyClosed.set(true)
+            mainHandler.removeCallbacks(attachTimeout)
             pump.close()
             synchronized(sendLock) {
                 socketReady = false
@@ -961,6 +971,21 @@ class BridgeClient(
         allowPartialOnFailure: Boolean = false,
         maxResponseBytes: Int = Int.MAX_VALUE,
         onEvent: (JSONObject) -> Unit = {},
+    ): BridgeSendResult<List<JSONObject>> {
+        if (payload.optString("type").startsWith("session.")) {
+            return withTimeoutOrNull(SESSION_TIMEOUT_MS) {
+                exchangeBridgeMessage(machine, payload, allowPartialOnFailure, maxResponseBytes, onEvent)
+            } ?: BridgeSendResult(Result.failure(IOException("Session request timed out. Reconnect and retry.")))
+        }
+        return exchangeBridgeMessage(machine, payload, allowPartialOnFailure, maxResponseBytes, onEvent)
+    }
+
+    private suspend fun exchangeBridgeMessage(
+        machine: Machine,
+        payload: JSONObject,
+        allowPartialOnFailure: Boolean,
+        maxResponseBytes: Int,
+        onEvent: (JSONObject) -> Unit,
     ): BridgeSendResult<List<JSONObject>> {
         try {
             withContext(Dispatchers.IO) { beforeSend() }
@@ -1310,6 +1335,7 @@ class BridgeClient(
 
     private companion object {
         const val TIMEOUT_MS = 10_000
+        const val SESSION_TIMEOUT_MS = 240_000L
     }
 }
 

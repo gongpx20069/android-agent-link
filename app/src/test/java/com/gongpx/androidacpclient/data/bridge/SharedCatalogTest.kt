@@ -8,6 +8,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SharedCatalogTest {
+    @Test fun pollingDoesNotReattachForOurOwnIdleSnapshotOrAnOlderCatalogResponse() {
+        val row = remote().put("eventGeneration", "g").put("revision", 40)
+        val local = mergeSharedChat(machine, row, null).copy(bridgeEventGeneration = "g", lastBridgeEventId = 40)
+        val idle = local.copy(agentStatus = "idle", lastBridgeEventId = 42)
+        assertFalse(idle.hasUnappliedCatalogEvents(row))
+        assertFalse(idle.hasUnappliedCatalogEvents(row.put("revision", 42)))
+        assertTrue(idle.hasUnappliedCatalogEvents(row.put("revision", 43)))
+        assertTrue(idle.hasUnappliedCatalogEvents(row.put("revision", 0).put("eventGeneration", "new")))
+    }
+
     @Test fun idleChatCanRetainAndClearBackgroundActivity() {
         val chat = mergeSharedChat(machine, remote().put("status", "idle")
             .put("backgroundWork", true).put("scheduledTasks", 2), null)

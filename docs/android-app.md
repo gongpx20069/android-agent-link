@@ -709,6 +709,12 @@ On connect or reconnect, Android sends:
 Android responsibilities:
 
 - Persist the Bridge event generation and latest applied `eventId` for each chat. Advance the checkpoint only after applying an event.
+- Save the final idle or failed status and its cursor together before releasing an
+  inactive connection. Catalog polling only invalidates synchronized chats for a
+  new generation or events beyond the applied cursor, not for the attach itself.
+- The initial status snapshot and one-shot session requests have a four-minute
+  deadline. A missing snapshot triggers reconnect; heartbeats and replayed status
+  are not confirmation. This deadline does not stop running agent turns.
 - Apply replayed events idempotently.
 - If replay history was truncated, keep the old checkpoint guarded while reloading recent ACP session history. Commit the recovered history and deferred event checkpoint only after both recovery and the attach status snapshot complete.
 - Render busy/idle/waitingApproval from bridge `chat.status`, not from WebSocket open/closed state.

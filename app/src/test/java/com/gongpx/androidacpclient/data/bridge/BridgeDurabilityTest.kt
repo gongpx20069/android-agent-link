@@ -21,6 +21,45 @@ import org.robolectric.Shadows.shadowOf
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28], manifest = Config.NONE)
 class BridgeDurabilityTest {
+    @Test fun missingSnapshotTimesOutButConfirmedChatStaysConnected() {
+        MockWebServer().use { server ->
+            val statuses = mutableListOf<String>()
+            val failures = mutableListOf<String>()
+            val sockets = listOf("waiting", "confirmed")
+            repeat(sockets.size) {
+                server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                    override fun onMessage(webSocket: WebSocket, text: String) {
+                        val id = JSONObject(text).getString("chatId")
+                        webSocket.send("""{"type":"chat.attached","chatId":"$id","latestEventId":1}""")
+                        webSocket.send("""{"type":"chat.status","chatId":"$id","eventId":1,"status":"idle","snapshot":${id == "confirmed"}}""")
+                        webSocket.send("""{"type":"bridge.heartbeat"}""")
+                    }
+                }))
+            }
+            server.start()
+            val bridge = BridgeClient()
+            val connections = sockets.map { id ->
+                bridge.openChatConnection(
+                    Machine("m", "M", server.url("/").toString(), "token", "f"), id, "agent", "workspace", 0,
+                    onStatus = { _, _, _, _, _ -> statuses.add(id) },
+                    onFailure = { failures.add(id) },
+                )
+            }
+            try {
+                val clock = shadowOf(Looper.getMainLooper())
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4)
+                while (statuses.size < 2 && System.nanoTime() < deadline) {
+                    clock.idleFor(java.time.Duration.ofMillis(40))
+                    Thread.sleep(10)
+                }
+                assertEquals(sockets.toSet(), statuses.toSet())
+                assertTrue(failures.isEmpty())
+                clock.idleFor(java.time.Duration.ofMinutes(5))
+                assertEquals(listOf("waiting"), failures)
+            } finally { connections.forEach { it.close() } }
+        }
+    }
+
     @Test fun immediateDeliveryIsAReceiptNotACompletionOrNewActiveOperation() {
         val server = MockWebServer()
         val received = mutableListOf<String>()

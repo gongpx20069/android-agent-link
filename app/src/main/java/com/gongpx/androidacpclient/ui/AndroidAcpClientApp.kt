@@ -187,6 +187,7 @@ import com.gongpx.androidacpclient.data.notification.shouldNotifyMonitoredComple
 import com.gongpx.androidacpclient.data.tunnel.TunnelAccounts
 import com.gongpx.androidacpclient.data.bridge.restoreQueuedPrompts
 import com.gongpx.androidacpclient.data.bridge.mergeSharedChat
+import com.gongpx.androidacpclient.data.bridge.hasUnappliedCatalogEvents
 import com.gongpx.androidacpclient.data.bridge.listSharedChats
 import com.gongpx.androidacpclient.data.bridge.deleteSharedChat
 import com.gongpx.androidacpclient.data.bridge.retryPendingChatDeletions
@@ -1152,6 +1153,7 @@ fun AgentLinkApp(
         ) {
             return
         }
+        var releaseConnection = false
         when (status) {
             "busy", "waitingApproval" -> {
                 if (chatId !in busyChatIds) busyChatIds.add(chatId)
@@ -1171,18 +1173,20 @@ fun AgentLinkApp(
                     chats.firstOrNull { it.id == chatId }?.queuedPrompts?.any { it.removing } == true
                 val recovering = chats.firstOrNull { it.id == chatId }?.bridgeResyncRequired == true
                 val hasBackground = chats.firstOrNull { it.id == chatId }?.let { it.backgroundWork || it.scheduledTasks > 0 } == true
-                if (!recovering && !hasBackground && selectedChatId != chatId && (status == "failed" || !hasRemovalTombstones)) {
-                    chatConnections.remove(chatId)?.close()
-                }
+                releaseConnection = !recovering && !hasBackground && selectedChatId != chatId &&
+                    (status == "failed" || !hasRemovalTombstones)
             }
             "disconnected" -> Unit
         }
         val latest = chats.firstOrNull { it.id == chatId } ?: return
-        upsertChat(latest.copy(
+        // Closing the socket also closes the event pump before its normal checkpoint callback.
+        val applied = if (releaseConnection && eventId != null) latest.recordBridgeEventId(eventId) else latest
+        upsertChat(applied.copy(
             agentStatus = if (status == "disconnected") latest.agentStatus else status,
             lastSyncAtMillis = if (status == "disconnected") latest.lastSyncAtMillis else System.currentTimeMillis(),
             connectionError = if (status == "disconnected") latest.connectionError else null,
         ))
+        if (releaseConnection) chatConnections.remove(chatId)?.close()
     }
 
     fun handlePromptStarted(chatId: String, operationId: String, content: String) {
@@ -1913,6 +1917,7 @@ fun AgentLinkApp(
         }.map { it.id }
         chatConnections.values.toList().forEach { it.close() }
         chatConnections.clear()
+        statusSynchronizedChatIds.clear()
         foregroundJobs.toList().forEach { it.cancel() }
         val backgroundIds = monitored + chatStore.pendingDeletions.value.map { it.chatId } + deletingChatIds
         if (backgroundIds.isNotEmpty()) {
@@ -1957,7 +1962,6 @@ fun AgentLinkApp(
             chatNotificationManager.reconcileRemovedChats(chatStore.removedChatIds(), approvals)
             unreadChatIds.clear()
             unreadChatIds.addAll(chatStore.loadUnreadChatIds())
-            statusSynchronizedChatIds.clear()
             busyChatIds.clear()
             busyChatIds.addAll(chats.filter {
                 it.backgroundWork || it.scheduledTasks > 0 ||
@@ -2016,7 +2020,6 @@ fun AgentLinkApp(
     LaunchedEffect(machineConnectionKeys, appInForeground.value, uiOwnsConnections, storesLoaded, selectedTab) {
         if (!appInForeground.value || !uiOwnsConnections || !storesLoaded || storageError != null ||
             selectedTab == AppTab.Dashboard) return@LaunchedEffect
-        val revisions = mutableMapOf<String, Long>()
         val catalogFailures = mutableSetOf<String>()
         while (true) {
             for (machine in machines.toList()) {
@@ -2040,8 +2043,7 @@ fun AgentLinkApp(
                         }
                         val merged = mergeSharedChat(machine, remote, local)
                         if (local != merged) upsertChat(merged)
-                        val revision = remote.optLong("revision")
-                        if (revisions.put(id, revision) != revision && id !in chatConnections) {
+                        if (id !in chatConnections && merged.hasUnappliedCatalogEvents(remote)) {
                             statusSynchronizedChatIds.remove(id)
                         }
                     }

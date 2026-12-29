@@ -16,10 +16,19 @@ import androidx.compose.ui.test.assertTextEquals
 import androidx.test.core.app.ApplicationProvider
 import com.gongpx.androidacpclient.MainActivity
 import com.gongpx.androidacpclient.data.model.Chat
+import com.gongpx.androidacpclient.data.model.Machine
+import com.gongpx.androidacpclient.data.store.MachineStore
 import com.gongpx.androidacpclient.data.store.ChatDatabase
 import com.gongpx.androidacpclient.data.store.ChatStore
 import com.gongpx.androidacpclient.data.store.RecordCipher
 import javax.crypto.KeyGenerator
+import java.util.concurrent.atomic.AtomicInteger
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.ExternalResource
@@ -84,6 +93,58 @@ class ActivityRotationTest {
             block(controller)
         } finally {
             controller.pause().stop().destroy()
+        }
+    }
+
+    @Test fun idleSnapshotDoesNotTriggerAnotherAttachOnEachCatalogPoll() {
+        MockWebServer().use { server ->
+            val attaches = AtomicInteger()
+            val polls = AtomicInteger()
+            val revision = AtomicInteger()
+            repeat(24) {
+                server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
+                    override fun onMessage(webSocket: WebSocket, text: String) {
+                        val request = JSONObject(text)
+                        if (request.optString("type") == "chat.attach") {
+                            attaches.incrementAndGet()
+                            val cursor = revision.incrementAndGet()
+                            webSocket.send("""{"type":"chat.attached","chatId":"rotation-chat","eventGeneration":"g","latestEventId":${cursor - 1}}""")
+                            webSocket.send("""{"type":"chat.status","chatId":"rotation-chat","eventId":$cursor,"status":"idle","snapshot":true}""")
+                            return
+                        }
+                        val data = if (request.optString("action") == "chat.list") {
+                            polls.incrementAndGet()
+                            JSONObject("""{"chats":[{"chatId":"rotation-chat","workspaceId":"workspace","workspacePath":"C:\\repo","agentId":"copilot-cli","eventGeneration":"g","revision":${revision.get()},"status":"idle"}]}""")
+                        } else JSONObject("""{"workspaces":[]}""")
+                        webSocket.send(JSONObject().put("type", "control.result").put("requestId", request.getString("requestId"))
+                            .put("status", "ok").put("data", data).toString())
+                        webSocket.send("""{"type":"bridge.done"}""")
+                    }
+                }))
+            }
+            server.start()
+            MachineStore(ApplicationProvider.getApplicationContext()).upsert(
+                Machine("missing-machine", "Computer", server.url("/").toString(), "token", "f"),
+            )
+            withActivity {
+                fun awaitBridge(condition: () -> Boolean) {
+                    compose.waitUntil(15_000) {
+                        compose.mainClock.advanceTimeBy(500, ignoreFrameDuration = true)
+                        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+                            .idleFor(java.time.Duration.ofMillis(100))
+                        condition()
+                    }
+                }
+                awaitBridge { store.snapshot().single().lastBridgeEventId > 0 }
+                assertEquals(1, store.snapshot().single().lastBridgeEventId)
+                val initialPolls = polls.get()
+                awaitBridge { polls.get() >= initialPolls + 3 }
+                assertEquals(1, attaches.get())
+                revision.incrementAndGet()
+                awaitBridge { store.snapshot().single().lastBridgeEventId >= 3 }
+                assertEquals(2, attaches.get())
+            }
         }
     }
 

@@ -29,6 +29,12 @@ suspend fun BridgeClient.listSharedChats(machine: Machine): List<JSONObject> =
         chats.values.toList()
     }
 
+internal fun Chat.hasUnappliedCatalogEvents(remote: JSONObject): Boolean {
+    val generation = remote.optString("eventGeneration").takeIf { it.isNotBlank() }
+    return (generation != null && generation != bridgeEventGeneration) ||
+        remote.optLong("revision", 0) > lastBridgeEventId
+}
+
 /** Preserve cached history and replay cursors; remote identity/binding is authoritative. */
 fun mergeSharedChat(machine: Machine, remote: JSONObject, local: Chat?): Chat {
     require(!remote.optBoolean("deleted")) { "A deleted shared chat cannot be imported." }
