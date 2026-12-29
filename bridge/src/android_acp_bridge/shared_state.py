@@ -356,6 +356,24 @@ class SharedState:
                     "eventGeneration": self.chat(chat).get("eventGeneration", self.generation) if self.db.execute(
                         "SELECT 1 FROM chats WHERE id=?", (chat,)).fetchone() else self.generation}
 
+    def recovery_events(self, chat: str, checkpoint: int) -> list[dict[str, Any]] | None:
+        if not 0 < checkpoint <= self.EVENT_LIMIT:
+            return None
+        with self.lock:
+            rows = self.db.execute("SELECT seq,data FROM events WHERE chat=? AND seq<=? ORDER BY seq",
+                                   (chat, checkpoint))
+            events = []
+            budget = 4 * 1024 * 1024
+            for seq, raw in rows:
+                budget -= len(raw.encode("utf-8"))
+                if budget < 0 or seq != len(events) + 1:
+                    return None
+                event = json.loads(raw)
+                if event.get("truncated") or event.get("eventId") != seq or event.get("chatId") != chat:
+                    return None
+                events.append(event)
+            return events if len(events) == checkpoint else None
+
     def reset_events(self, chat: str) -> str:
         with self.lock, self.db:
             self.db.execute("DELETE FROM events WHERE chat=?", (chat,))

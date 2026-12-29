@@ -642,6 +642,37 @@ class SharedControlTests(unittest.TestCase):
         self.assertFalse(runtime._active_prompts)
         self.assertFalse(runtime._prompt_operations)
 
+    def test_recovery_of_long_stream_uses_journal_without_reloading_busy_provider(self):
+        runtime = self.runtime()
+        chat = self.register(runtime)
+        runtime._append_event("chat", {"type": "chat.session", "sessionId": "saved", "resumable": True})
+        runtime._append_event("chat", {"type": "operation.started", "operationType": "chat.prompt",
+                                       "operationId": "op", "content": "question"})
+        runtime._append_event("chat", {"type": "operation.delivered", "operationType": "chat.prompt",
+                                       "operationId": "extra", "status": "delivered", "content": "also"})
+        for _ in range(600):
+            runtime._append_event("chat", {"type": "session/update", "update": {
+                "sessionUpdate": "agent_message_chunk", "messageId": "answer",
+                "content": {"type": "text", "text": "a "}}})
+        runtime._append_event("chat", {"type": "operation.done", "operationId": "op",
+                                       "operationType": "chat.prompt", "status": "completed"})
+        request = {"type": "session.loadRecent", **chat, "sessionId": "saved", "limit": 2, "recoveryOnly": True}
+        with patch.object(runtime.agent_manager, "load_recent_session", wraps=runtime.agent_manager.load_recent_session) as load:
+            runtime._copilot_activity["chat"] = {"backgroundWork": True}
+            self.assertEqual(runtime.websocket_responses(request)[0]["errorCode"], "session_busy")
+            runtime._copilot_activity.clear()
+            page = runtime.websocket_responses(request)[0]
+            self.assertEqual(page["latestEventId"], 604)
+            self.assertEqual([m["text"] for m in page["messages"]], ["also", "a " * 600])
+            self.assertEqual(page["messages"][-1]["activityId"], "answer")
+            older = runtime._history.page("chat", "saved", page["historyId"], page["nextBefore"], 2)
+            self.assertEqual(older["messages"][0]["text"], "question")
+            load.assert_not_called()
+            with runtime.shared.db:
+                runtime.shared.db.execute("DELETE FROM events WHERE chat='chat' AND seq=300")
+            runtime.websocket_responses(request)
+            load.assert_called_once()
+
     def test_automatic_history_recovery_preserves_other_subscribers_and_cursor(self):
         runtime = self.runtime()
         chat = self.register(runtime)

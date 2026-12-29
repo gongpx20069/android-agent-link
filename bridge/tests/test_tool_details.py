@@ -103,6 +103,18 @@ class ToolDetailsTests(unittest.TestCase):
                     for table in ("tool_details", "tool_snapshots"))
         self.assertLessEqual(total, self.store.QUOTA_BYTES)
 
+    def test_history_batches_quota_scans_and_keeps_cross_batch_updates(self):
+        scans = []
+        self.shared.db.set_trace_callback(lambda sql: scans.append(1) if "SUM(size)" in sql else None)
+        updates = [event(toolCallId=str(i), rawInput="private") for i in range(128)]
+        updates.append(event("tool_call_update", toolCallId="127", rawOutput="done"))
+        projected = self.store.capture_history("a", updates, "history")
+        self.assertLess(len(scans), 20)
+        self.assertNotIn("private", json.dumps(projected))
+        ref = projected[-1]["update"]["detailRef"]
+        self.assertEqual(projected[-2]["update"]["detailRef"], ref)
+        self.assertEqual(json.loads(self.store.page("a", ref)["text"])["rawOutput"], "done")
+
     def test_history_projects_final_state_and_storage_failure_never_publishes_body(self):
         runtime = BridgeRuntime(BridgeConfig(machine_name="test"), PairingStore())
         self.addCleanup(runtime.shared.close)

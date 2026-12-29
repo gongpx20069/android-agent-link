@@ -1218,8 +1218,10 @@ class BridgeRuntime:
 
     def _project_tool_history(self, chat_id: str, updates: list[Any]) -> list[Any]:
         scope = "history:" + secrets.token_hex(16)
-        projected = [self.tool_details.capture(chat_id, self.attachments.project_update(chat_id, update), scope)
-                     if isinstance(update, dict) else update for update in updates]
+        projected = self.tool_details.capture_history(chat_id, [
+            self.attachments.project_update(chat_id, update) if isinstance(update, dict) else update
+            for update in updates
+        ], scope)
         latest = {event["update"]["detailRef"]: event["update"] for event in projected
                   if isinstance(event, dict) and self.tool_details.is_tool(event) and event["update"].get("detailRef")}
         # Every historical occurrence points to the final retained tool snapshot.
@@ -1263,16 +1265,20 @@ class BridgeRuntime:
                         checkpoint = self._next_event_ids.get(chat_id, 1) - 1
                     self._history_loading_chats.add(chat_id)
                     claimed = True
-            result = self.agent_manager.load_recent_session(chat_id, agent_id, workspace_path, session_id, limit)
-            updates = result.get("updates", [])
-            if isinstance(updates, list):
-                updates = self._project_tool_history(chat_id, updates)
-            if result.get("truncated"):
-                raise AcpAgentError("Session history replay was incomplete; no history snapshot was created.")
-            page = self._history.create(
-                chat_id, session_id, updates if isinstance(updates, list) else [],
-                _int_or_default(result.get("scannedEvents"), 0), limit,
-            )
+            page = None
+            if recovery_only and agent_id == "copilot-cli" and checkpoint > CHAT_EVENT_LOG_LIMIT:
+                events = self.shared.recovery_events(chat_id, checkpoint)
+                if events is not None:
+                    page = self._history.recover_journal(chat_id, session_id, events, limit)
+            if page is None:
+                result = self.agent_manager.load_recent_session(chat_id, agent_id, workspace_path, session_id, limit)
+                if result.get("truncated"):
+                    raise AcpAgentError("Session history replay was incomplete; no history snapshot was created.")
+                updates = result.get("updates", [])
+                page = self._history.create(
+                    chat_id, session_id, self._project_tool_history(chat_id, updates) if isinstance(updates, list) else [],
+                    _int_or_default(result.get("scannedEvents"), 0), limit,
+                )
             if recovery_only:
                 return [
                     {"type": "session.loadRecent.result", **page, "eventGeneration": generation, "latestEventId": checkpoint},

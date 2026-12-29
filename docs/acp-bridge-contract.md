@@ -1082,7 +1082,12 @@ Automatic gap recovery sends `session.loadRecent` with `recoveryOnly: true`.
 It must match the registered agent, workspace and session, and cannot use
 `publishHistory`. It returns the existing `eventGeneration` and `latestEventId`
 without clearing events, rebinding the chat or notifying other subscribers to
-resync. A stale binding returns `CONFLICT`.
+resync. A stale binding returns `CONFLICT`. For an idle Copilot chat whose
+stream exceeded the in-memory replay window, the Bridge can build this page
+from the complete, contiguous shared journal for the current session. This
+does not request a second provider history load. Missing, truncated, oversized
+or mixed-session journals fall back to provider recovery. Explicit session
+selection always uses the provider.
 
 A successful explicit `session.loadRecent` also returns `eventGeneration` and
 `latestEventId: 0`: it rotates only that chat's replay generation and clears its

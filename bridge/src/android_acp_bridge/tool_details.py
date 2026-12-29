@@ -56,6 +56,28 @@ class ToolDetails:
             return str(data.get("eventGeneration", self.shared.generation)) + ":" + str(data.get("sessionId", ""))
 
     def capture(self, chat: str, event: dict[str, Any], scope: str) -> dict[str, Any]:
+        if event.get("sessionUpdate") not in TOOL_UPDATES and not self.is_tool(event):
+            return event
+        return self.capture_history(chat, [event], scope)[0]
+
+    def capture_history(self, chat: str, events: list[Any], scope: str) -> list[Any]:
+        # Bound lock hold time and avoid scanning the entire quota for every tool delta.
+        projected = []
+        for offset in range(0, len(events), 64):
+            with self.shared.lock, self.shared.db:
+                last_ref = None
+                for event in events[offset:offset + 64]:
+                    if isinstance(event, dict):
+                        captured = self._capture(chat, event, scope)
+                        if self.is_tool(captured) and "detailRef" not in event.get("update", event):
+                            last_ref = captured["update"]["detailRef"]
+                        event = captured
+                    projected.append(event)
+                if last_ref:
+                    self._purge(protect=last_ref)
+        return projected
+
+    def _capture(self, chat: str, event: dict[str, Any], scope: str) -> dict[str, Any]:
         if event.get("sessionUpdate") in TOOL_UPDATES:
             event = {"type": "session/update", "update": event}
         if not self.is_tool(event):
@@ -67,27 +89,25 @@ class ToolDetails:
             return {**event, "update": {key: value for key, value in update.items() if key in keys}}
         tool = str(update.get("toolCallId") or secrets.token_hex(16))
         now = time.time()
-        with self.shared.lock, self.shared.db:
+        row = None
+        if update.get("sessionUpdate") != "tool_call":
             row = self.shared.db.execute(
                 "SELECT ref,version,data FROM tool_details WHERE chat=? AND scope=? AND tool=? ORDER BY updated DESC LIMIT 1",
                 (chat, scope, tool),
             ).fetchone()
-            if update.get("sessionUpdate") == "tool_call":
-                row = None
-            ref, version, body = (row[0], row[1] + 1, json.loads(row[2])) if row else (secrets.token_hex(24), 1, {})
-            body.update(update)  # ACP arrays are replacement snapshots, not append deltas.
-            body["toolCallId"] = tool
-            body.setdefault("title", str(update.get("kind") or "Tool call"))
-            body.setdefault("status", "in_progress")
-            title, status = str(body["title"])[:256], str(body["status"])[:32]
-            raw = json.dumps(body, ensure_ascii=False, indent=2)
-            if len(raw.encode("utf-8")) > self.MAX_DETAIL_BYTES:
-                body = {"title": title, "status": status, "truncated": True,
-                        "notice": "Tool details exceeded the 4 MiB retention limit; this snapshot is incomplete."}
-                raw = json.dumps(body)
-            self.shared.db.execute("INSERT OR REPLACE INTO tool_details VALUES(?,?,?,?,?,?,?,?)",
-                                   (ref, chat, scope, tool, version, now, raw, len(raw.encode("utf-8"))))
-            self._purge(protect=ref)
+        ref, version, body = (row[0], row[1] + 1, json.loads(row[2])) if row else (secrets.token_hex(24), 1, {})
+        body.update(update)  # ACP arrays are replacement snapshots, not append deltas.
+        body["toolCallId"] = tool
+        body.setdefault("title", str(update.get("kind") or "Tool call"))
+        body.setdefault("status", "in_progress")
+        title, status = str(body["title"])[:256], str(body["status"])[:32]
+        raw = json.dumps(body, ensure_ascii=False, indent=2)
+        if len(raw.encode("utf-8")) > self.MAX_DETAIL_BYTES:
+            body = {"title": title, "status": status, "truncated": True,
+                    "notice": "Tool details exceeded the 4 MiB retention limit; this snapshot is incomplete."}
+            raw = json.dumps(body)
+        self.shared.db.execute("INSERT OR REPLACE INTO tool_details VALUES(?,?,?,?,?,?,?,?)",
+                               (ref, chat, scope, tool, version, now, raw, len(raw.encode("utf-8"))))
         summary = {"sessionUpdate": update["sessionUpdate"], "toolCallId": tool,
                    "title": title, "status": status, "detailRef": ref, "detailVersion": version,
                    "detailAvailable": True}

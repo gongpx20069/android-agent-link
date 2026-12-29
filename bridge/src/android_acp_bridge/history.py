@@ -35,6 +35,41 @@ class HistoryStore:
     def create(self, chat_id: str, session_id: str, updates: list[Any], scanned_events: int, limit: int) -> dict[str, Any]:
         history_id = "history_" + secrets.token_urlsafe(16)
         rows = _history_rows(without_inline_images(updates), history_id)
+        return self._store(chat_id, session_id, history_id, rows, scanned_events, limit)
+
+    def recover_journal(self, chat_id: str, session_id: str, events: list[dict[str, Any]], limit: int) -> dict[str, Any] | None:
+        updates = []
+        bound = False
+        for event in events:
+            kind = event["type"]
+            if kind == "chat.session":
+                if event.get("sessionId") != session_id:
+                    return None
+                bound = True
+            elif kind == "session/update":
+                update = event.get("update")
+                if not isinstance(update, dict) or update.get("sessionUpdate") == "user_message_chunk":
+                    # Published history has its own user rows and may span session boundaries.
+                    return None
+                updates.append(event)
+            elif kind in {"operation.started", "operation.delivered"} and event.get("operationType") == "chat.prompt":
+                if kind == "operation.delivered" and event.get("status") != "delivered":
+                    return None
+                updates.append({"timestamp": event.get("timestamp"), "update": {
+                    "sessionUpdate": "user_message_chunk", "messageId": event["operationId"],
+                    "content": {"type": "text", "text": event.get("content", "")},
+                    **({"image": event["image"]} if event.get("image") else {}),
+                }})
+        if not bound:
+            return None
+        history_id = "history_" + secrets.token_urlsafe(16)
+        rows = _history_rows(without_inline_images(updates), history_id, retain_message_ids=True)
+        if sum(row["kind"] == "text" for row in rows) < limit:
+            return None
+        return self._store(chat_id, session_id, history_id, rows, len(events), limit)
+
+    def _store(self, chat_id: str, session_id: str, history_id: str, rows: list[dict[str, Any]],
+               scanned_events: int, limit: int) -> dict[str, Any]:
         with self._lock:
             self._purge()
             for key, snapshot in list(self._snapshots.items()):
@@ -90,7 +125,7 @@ class HistoryStore:
         }
 
 
-def _history_rows(updates: list[Any], history_id: str) -> list[dict[str, Any]]:
+def _history_rows(updates: list[Any], history_id: str, *, retain_message_ids: bool = False) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     message_ids: dict[int, str] = {}
     for event in updates:
@@ -119,6 +154,8 @@ def _history_rows(updates: list[Any], history_id: str) -> list[dict[str, Any]]:
                 continue
             message_ids[len(rows)] = message_id
             row = {"role": role, "text": text, "kind": "text", "title": "", "details": "", "activityId": ""}
+            if retain_message_ids and role == "agent" and message_id:
+                row["activityId"] = message_id
             if image is not None:
                 row["image"] = image
         else:

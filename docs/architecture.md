@@ -209,7 +209,10 @@ generation resets. Restart ambiguity is represented as interrupted, not success.
 The stdlib transport bounds each connection's outbound bytes/message count and
 pending requests. A write watchdog shuts down only a failed or stalled socket,
 waking its reader/writer and removing subscriptions without cancelling accepted
-operations. Reconnection uses the durable event journal. Connection-scoped logs
+operations. Reconnection uses the durable event journal. When an idle Copilot
+turn outgrows the live replay window, automatic history recovery prefers a
+bounded, complete journal snapshot over reloading the live SDK session.
+Connection-scoped logs
 associate transport failures with chat IDs, not just a localhost relay port.
 Terminal stdout/stderr capture assembles complete lines per writing thread and
 omits empty notices. Repeated known Dev Tunnel SSH send-window waits are counted
