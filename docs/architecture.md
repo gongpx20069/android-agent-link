@@ -212,6 +212,8 @@ waking its reader/writer and removing subscriptions without cancelling accepted
 operations. Reconnection uses the durable event journal. When an idle Copilot
 turn outgrows the live replay window, automatic history recovery prefers a
 bounded, complete journal snapshot over reloading the live SDK session.
+Copilot provider fallback stores its recovery checkpoint on the existing
+expiring history snapshot so identical retries reuse the projected rows.
 Connection-scoped logs
 associate transport failures with chat IDs, not just a localhost relay port.
 Terminal stdout/stderr capture assembles complete lines per writing thread and

@@ -191,6 +191,28 @@ class ApprovalCardTest {
         compose.onNodeWithText("Newest request").assertIsDisplayed()
     }
 
+    @Test fun recoveryCannotBeRestartedWhileLoadingAndSkippingRequiresConfirmation() {
+        val loading = mutableStateOf(true)
+        var retries = 0
+        var continued = false
+        val chat = Chat("chat", "Title", "m", "Computer", "ws", "Project", "C:\\repo", "agent", "Agent", 1,
+            bridgeResyncRequired = true, agentStatus = "idle")
+        compose.setContent { MaterialTheme {
+            ChatDetailScreen(PaddingValues(), chat, false, ConnectionState.Online, emptyList(), { _, _ -> },
+                false, false, {}, { retries++ }, {}, { false }, {}, {}, recoveringHistory = loading.value,
+                onContinueWithGap = { continued = true })
+        } }
+        compose.onNodeWithText("Retry").assertDoesNotExist()
+        compose.onNodeWithText("Continue").performClick()
+        compose.onNodeWithText("Cancel").performClick()
+        compose.runOnIdle { assertFalse(continued); loading.value = false }
+        compose.onNodeWithText("Retry").performClick()
+        compose.runOnIdle { assertEquals(1, retries) }
+        compose.onNodeWithText("Continue").performClick()
+        compose.onNodeWithText("Keep and continue").performClick()
+        compose.runOnIdle { assertTrue(continued) }
+    }
+
     @Test fun staleNotificationDoesNotKeepChatInApprovalFocusMode() {
         var consumed = false
         val chat = Chat("chat", "Title", "m", "Computer", "ws", "Project", "C:\\repo", "agent", "Agent", 1)

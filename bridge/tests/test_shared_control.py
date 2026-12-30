@@ -673,6 +673,33 @@ class SharedControlTests(unittest.TestCase):
             runtime.websocket_responses(request)
             load.assert_called_once()
 
+    def test_short_journal_retries_reuse_provider_snapshot_until_next_event(self):
+        runtime = self.runtime()
+        chat = self.register(runtime)
+        runtime._append_event("chat", {"type": "chat.session", "sessionId": "saved", "resumable": True})
+        for _ in range(3):
+            runtime._append_event("chat", {"type": "chat.status", "status": "idle"})
+        request = {"type": "session.loadRecent", **chat, "sessionId": "saved", "limit": 1, "recoveryOnly": True}
+        updates = [{"type": "session/update", "update": {"sessionUpdate": "tool_call", "toolCallId": str(i),
+                    "title": "powershell", "status": "completed"}} for i in range(2000)]
+        for text in ("first", "last"):
+            updates.append({"type": "session/update", "update": {"sessionUpdate": "agent_message_chunk",
+                            "messageId": text, "content": {"type": "text", "text": text}}})
+        with patch.object(runtime.agent_manager, "load_recent_session", return_value={"updates": updates}) as load, \
+                patch.object(runtime, "_project_tool_history", wraps=runtime._project_tool_history) as project:
+            page = runtime.websocket_responses(request)[0]
+            self.assertEqual(page["latestEventId"], 4)
+            for _ in range(3):
+                self.assertEqual(runtime.websocket_responses(request)[0], page)
+            load.assert_called_once()
+            project.assert_called_once()
+            older = runtime._history.page("chat", "saved", page["historyId"], page["nextBefore"], 1)
+            self.assertEqual(older["messages"][-1]["text"], "first")
+            runtime._append_event("chat", {"type": "chat.status", "status": "idle"})
+            load.return_value = {"updates": updates[-1:]}
+            self.assertNotEqual(runtime.websocket_responses(request)[0]["historyId"], page["historyId"])
+            self.assertEqual(load.call_count, 2)
+
     def test_automatic_history_recovery_preserves_other_subscribers_and_cursor(self):
         runtime = self.runtime()
         chat = self.register(runtime)

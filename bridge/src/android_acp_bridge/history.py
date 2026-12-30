@@ -23,6 +23,7 @@ class HistorySnapshot:
     rows: list[dict[str, Any]]
     scanned_events: int
     expires_at: float
+    recovery_key: tuple[str, int, int] | None
 
 
 class HistoryStore:
@@ -32,10 +33,19 @@ class HistoryStore:
         self.max_snapshots = max_snapshots
         self.ttl_seconds = ttl_seconds
 
-    def create(self, chat_id: str, session_id: str, updates: list[Any], scanned_events: int, limit: int) -> dict[str, Any]:
+    def create(self, chat_id: str, session_id: str, updates: list[Any], scanned_events: int, limit: int,
+               *, recovery_key: tuple[str, int, int] | None = None) -> dict[str, Any]:
         history_id = "history_" + secrets.token_urlsafe(16)
         rows = _history_rows(without_inline_images(updates), history_id)
-        return self._store(chat_id, session_id, history_id, rows, scanned_events, limit)
+        return self._store(chat_id, session_id, history_id, rows, scanned_events, limit, recovery_key)
+
+    def retry_page(self, chat_id: str, session_id: str, key: tuple[str, int, int]) -> dict[str, Any] | None:
+        with self._lock:
+            self._purge()
+            for history_id, snapshot in self._snapshots.items():
+                if (snapshot.chat_id, snapshot.session_id, snapshot.recovery_key) == (chat_id, session_id, key):
+                    return self._page(history_id, snapshot, len(snapshot.rows), key[2])
+        return None
 
     def recover_journal(self, chat_id: str, session_id: str, events: list[dict[str, Any]], limit: int) -> dict[str, Any] | None:
         updates = []
@@ -69,7 +79,7 @@ class HistoryStore:
         return self._store(chat_id, session_id, history_id, rows, len(events), limit)
 
     def _store(self, chat_id: str, session_id: str, history_id: str, rows: list[dict[str, Any]],
-               scanned_events: int, limit: int) -> dict[str, Any]:
+               scanned_events: int, limit: int, recovery_key: tuple[str, int, int] | None = None) -> dict[str, Any]:
         with self._lock:
             self._purge()
             for key, snapshot in list(self._snapshots.items()):
@@ -77,7 +87,8 @@ class HistoryStore:
                     del self._snapshots[key]
             while len(self._snapshots) >= self.max_snapshots:
                 del self._snapshots[next(iter(self._snapshots))]
-            snapshot = HistorySnapshot(chat_id, session_id, rows, scanned_events, time.monotonic() + self.ttl_seconds)
+            snapshot = HistorySnapshot(chat_id, session_id, rows, scanned_events,
+                                       time.monotonic() + self.ttl_seconds, recovery_key)
             self._snapshots[history_id] = snapshot
             return self._page(history_id, snapshot, len(rows), limit)
 

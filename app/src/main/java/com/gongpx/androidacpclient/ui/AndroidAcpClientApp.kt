@@ -1569,10 +1569,16 @@ fun AgentLinkApp(
         context.startActivity(Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:$DEVELOPER_EMAIL")))
     }
 
-    fun applyRecoveredHistory(chatId: String, page: HistoryPage) {
+    fun applyRecoveredHistory(chatId: String, page: HistoryPage, originalConnection: ChatConnection?) {
         val latest = chats.firstOrNull { it.id == chatId } ?: return
         val checkpoint = pendingResyncEventIds.remove(chatId)
+        // The idle snapshot and page may already describe exactly the same point in the stream.
+        val synchronized = originalConnection != null && chatConnections[chatId] === originalConnection &&
+            latest.canRecoverHistory(chatId in statusSynchronizedChatIds) && latest.queuedPrompts.isEmpty() &&
+            page.eventGeneration != null && page.eventGeneration == latest.bridgeEventGeneration &&
+            checkpoint != null && checkpoint == page.latestEventId
         val recovered = latest.copy(
+            bridgeResyncRequired = !synchronized,
             messages = reconcileRecentSessionMessages(latest.messages, page.messages),
             historyId = page.historyId,
             historyNextBefore = page.nextBefore,
@@ -1582,7 +1588,11 @@ fun AgentLinkApp(
             lastBridgeEventId = page.latestEventId ?: checkpoint ?: latest.lastBridgeEventId,
         )
         upsertChat(recovered)
-        awaitingRecoverySnapshot.add(chatId)
+        if (!synchronized) {
+            chatConnections.remove(chatId)?.close()
+            statusSynchronizedChatIds.remove(chatId)
+            awaitingRecoverySnapshot.add(chatId)
+        }
     }
 
     fun recoverTruncatedHistory(chatId: String, busyRetries: Int = 3) {
@@ -1614,6 +1624,7 @@ fun AgentLinkApp(
             }
             return
         }
+        val originalConnection = chatConnections[chatId]
         val job = launchBridge {
             val result = bridgeClient.loadRecentSessionPage(
                 currentMachine, chatId, current.agentId, current.workspacePath, sessionId,
@@ -1622,17 +1633,15 @@ fun AgentLinkApp(
             val latest = chats.firstOrNull { it.id == chatId } ?: return@launchBridge
             if (!latest.bridgeResyncRequired) return@launchBridge
             if (latest.acpSessionId != sessionId || latest.agentId != current.agentId ||
-                latest.workspacePath != current.workspacePath) {
+                latest.workspacePath != current.workspacePath ||
+                latest.bridgeEventGeneration != current.bridgeEventGeneration) {
                 chatConnections.remove(chatId)?.close()
                 statusSynchronizedChatIds.remove(chatId)
                 return@launchBridge
             }
             val error = result.exceptionOrNull()
             if (error == null) {
-                // Merge before replaying events newer than the page, but keep sends gated until the snapshot.
-                chatConnections.remove(chatId)?.close()
-                statusSynchronizedChatIds.remove(chatId)
-                applyRecoveredHistory(chatId, result.getOrThrow())
+                applyRecoveredHistory(chatId, result.getOrThrow(), originalConnection)
             } else if ((error as? BridgeRequestException)?.errorCode == "session_busy" && busyRetries > 0) {
                 delay(5_000)
                 historyRecoveryJobs.remove(chatId)
@@ -1650,6 +1659,14 @@ fun AgentLinkApp(
             if (historyRecoveryJobs[chatId] === job) historyRecoveryJobs.remove(chatId)
         }
     }
+
+    fun canContinueWithGap(chat: Chat): Boolean =
+        chat.canRecoverHistory(chat.id in statusSynchronizedChatIds) &&
+            chat.id in chatConnections && chat.id !in busyChatIds && chat.id !in awaitingRecoverySnapshot &&
+            chat.id !in sessionLoadingChatIds && chat.id !in configuringChatIds && chat.id !in deletingChatIds &&
+            chat.acpSessionId != null && chat.acpSessionResumable && chat.queuedPrompts.isEmpty() &&
+            chat.bridgeEventGeneration != null && pendingResyncEventIds[chat.id] != null &&
+            approvals.none { it.chatId == chat.id && it.status.isActionable() }
 
     val recoverableChatIds = chats.filter {
         it.canRecoverHistory(it.id in statusSynchronizedChatIds, it.id in failedHistoryRecoveryChatIds)
@@ -2546,9 +2563,34 @@ fun AgentLinkApp(
                             sessionOperationChatIds = (sessionLoadingChatIds + configuringChatIds + deletingChatIds + historyRecoveryJobs.keys).toSet(),
                             onApprovalDecision = ::updateApproval,
                             onLoadOlder = ::loadOlderHistory,
+                            recoveringHistoryIds = historyRecoveryJobs.keys.toSet(),
+                            onContinueWithGap = chats.firstOrNull { it.id == selectedChatId && canContinueWithGap(it) }?.let { shown ->
+                                {
+                                    val current = chats.firstOrNull { it.id == shown.id }
+                                    if (current != null && current.acpSessionId == shown.acpSessionId &&
+                                        current.bridgeEventGeneration == shown.bridgeEventGeneration && canContinueWithGap(current)
+                                    ) {
+                                        historyRecoveryJobs.remove(current.id)?.cancel()
+                                        val checkpoint = pendingResyncEventIds.remove(current.id)!!
+                                        upsertChat(current.recordBridgeEventId(checkpoint).copy(bridgeResyncRequired = false)
+                                            .withMessage(MessageRole.System, strings.reliability(
+                                                "Continued with a gap in local history. The remote session was not reset.",
+                                                "已保留现有消息并继续对话。本地历史有缺口，远端会话未重置。",
+                                            )))
+                                    }
+                                }
+                            },
                             onRetryConnection = { chat ->
-                                historyRecoveryJobs.remove(chat.id)?.cancel()
                                 if (chat.id in sessionLoadingChatIds) return@ChatsScreen
+                                if (chat.bridgeResyncRequired && chat.id in statusSynchronizedChatIds &&
+                                    chat.id in chatConnections && chat.id !in awaitingRecoverySnapshot &&
+                                    chat.canRecoverHistory(true) && chat.acpSessionId != null
+                                ) {
+                                    failedHistoryRecoveryChatIds.remove(chat.id)
+                                    recoverTruncatedHistory(chat.id)
+                                    return@ChatsScreen
+                                }
+                                historyRecoveryJobs.remove(chat.id)?.cancel()
                                 authenticationRequiredChatIds.remove(chat.id)
                                 failedHistoryRecoveryChatIds.remove(chat.id)
                                 statusSynchronizedChatIds.remove(chat.id)
@@ -2892,6 +2934,8 @@ internal fun ChatsScreen(
     approvalToReveal: String? = null,
     onApprovalRevealed: () -> Unit = {},
     onReorderChats: (List<String>) -> Unit = {},
+    recoveringHistoryIds: Set<String> = emptySet(),
+    onContinueWithGap: (() -> Unit)? = null,
 ) {
     val strings = LocalAppStrings.current
     val detailStateHolder = rememberSaveableStateHolder()
@@ -2948,6 +2992,8 @@ internal fun ChatsScreen(
             onCancelTask = { onCancelTask(selectedChat) },
             onLoadOlder = { onLoadOlder(selectedChat) },
             onRetryConnection = { onRetryConnection(selectedChat) },
+            recoveringHistory = selectedChat.id in recoveringHistoryIds,
+            onContinueWithGap = onContinueWithGap,
             onBack = onBackToList,
             onSendMessage = { onSendMessage(selectedChat, it) },
             imageContext = machines.firstOrNull { it.id == selectedChat.machineId }?.let { machine ->
@@ -3231,9 +3277,14 @@ internal fun ChatDetailScreen(
     imageContext: ImagePromptContext? = null,
     approvalToReveal: String? = null,
     onApprovalRevealed: () -> Unit = {},
+    recoveringHistory: Boolean = false,
+    onContinueWithGap: (() -> Unit)? = null,
 ) {
     val strings = LocalAppStrings.current
     var showConnectionDetails by rememberSaveable(chat.id) { mutableStateOf(false) }
+    var confirmGap by remember(chat.id, chat.acpSessionId, chat.bridgeEventGeneration, chat.bridgeResyncRequired) {
+        mutableStateOf(false)
+    }
     val visibleMessages = remember(chat.messages) {
         chat.messages.filter { it.kind != ChatMessageKind.CommandUpdate && it.kind != ChatMessageKind.ConfigUpdate }
     }
@@ -3365,6 +3416,10 @@ internal fun ChatDetailScreen(
                         "Connected. History recovery is waiting for background work and scheduled tasks to finish.",
                         "连接正常，等待后台工作和定时任务结束后自动补齐历史。",
                     )
+                    recoveringHistory -> strings.reliability(
+                        "Connected. Loading missing history…",
+                        "连接正常，正在补齐历史记录…",
+                    )
                     else -> strings.reliability(
                         "Connected, but history is incomplete. If recovery failed, tap Retry.",
                         "连接正常，但历史尚未补齐；若恢复失败，请点击重试。",
@@ -3372,7 +3427,26 @@ internal fun ChatDetailScreen(
                 }
                 Text(notice, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error)
-                OutlinedButton(onClick = onRetryConnection) { Text(strings.reliability("Retry", "重试")) }
+                if (!recoveringHistory || connectionState != ConnectionState.Online) {
+                    OutlinedButton(onClick = onRetryConnection) { Text(strings.reliability("Retry", "重试")) }
+                }
+                if (onContinueWithGap != null) {
+                    TextButton(onClick = { confirmGap = true }) { Text(strings.reliability("Continue", "继续对话")) }
+                    if (confirmGap) AlertDialog(
+                        onDismissRequest = { confirmGap = false },
+                        title = { Text(strings.reliability("Continue with incomplete history?", "保留历史缺口并继续？")) },
+                        text = { Text(strings.reliability(
+                            "Missing messages will not be replayed automatically. Saved messages and the remote session are kept. No prompt will be sent.",
+                            "缺失的消息不会再自动补回。已保存的消息和远端会话都会保留，不会自动发送消息。",
+                        )) },
+                        confirmButton = { TextButton(onClick = { confirmGap = false; onContinueWithGap() }) {
+                            Text(strings.reliability("Keep and continue", "保留并继续"))
+                        } },
+                        dismissButton = { TextButton(onClick = { confirmGap = false }) {
+                            Text(strings.reliability("Cancel", "取消"))
+                        } },
+                    )
+                }
             }
         }
         if (approvals.isNotEmpty()) {

@@ -1265,8 +1265,9 @@ class BridgeRuntime:
                         checkpoint = self._next_event_ids.get(chat_id, 1) - 1
                     self._history_loading_chats.add(chat_id)
                     claimed = True
-            page = None
-            if recovery_only and agent_id == "copilot-cli" and checkpoint > CHAT_EVENT_LOG_LIMIT:
+            retry_key = (generation, checkpoint, limit) if recovery_only and agent_id == "copilot-cli" else None
+            page = self._history.retry_page(chat_id, session_id, retry_key) if retry_key else None
+            if page is None and retry_key and checkpoint > CHAT_EVENT_LOG_LIMIT:
                 events = self.shared.recovery_events(chat_id, checkpoint)
                 if events is not None:
                     page = self._history.recover_journal(chat_id, session_id, events, limit)
@@ -1277,7 +1278,7 @@ class BridgeRuntime:
                 updates = result.get("updates", [])
                 page = self._history.create(
                     chat_id, session_id, self._project_tool_history(chat_id, updates) if isinstance(updates, list) else [],
-                    _int_or_default(result.get("scannedEvents"), 0), limit,
+                    _int_or_default(result.get("scannedEvents"), 0), limit, recovery_key=retry_key,
                 )
             if recovery_only:
                 return [

@@ -348,7 +348,9 @@ Permission modes for MVP:
 - Maintain a persistent chat connection while the chat is active.
 - Recover from mobile network drops by reconnecting and replaying missed bridge events.
   Automatic history recovery must not reset other clients' replay positions or
-  leave Retry blocked indefinitely.
+  leave Retry blocked indefinitely. Do not cancel an in-flight load on repeated
+  taps. Allow explicit confirmation to keep a local history gap and continue
+  an idle, synchronized, resumable session without deleting the chat.
 - Show busy, idle, waiting-for-approval, and disconnected states from bridge-reported chat status.
 - For native Copilot, remain busy while background agents or attached shell
   commands are running, even if the main agent has returned a waiting reply.

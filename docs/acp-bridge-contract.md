@@ -1086,8 +1086,10 @@ resync. A stale binding returns `CONFLICT`. For an idle Copilot chat whose
 stream exceeded the in-memory replay window, the Bridge can build this page
 from the complete, contiguous shared journal for the current session. This
 does not request a second provider history load. Missing, truncated, oversized
-or mixed-session journals fall back to provider recovery. Explicit session
-selection always uses the provider.
+or mixed-session journals fall back to provider recovery. Identical Copilot
+retries for the same binding, generation, checkpoint and limit reuse the
+unexpired provider recovery snapshot after the usual busy and binding checks.
+Explicit session selection always uses the provider.
 
 A successful explicit `session.loadRecent` also returns `eventGeneration` and
 `latestEventId: 0`: it rotates only that chat's replay generation and clears its
